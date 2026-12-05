@@ -80,7 +80,7 @@ full = [
 ]
 
 [dev-dependencies]
-rmcp = { version = "3.1.2", features = ["server", "transport-io"] }
+rmcp = { version = "3.1.2", default-features = false, features = ["server", "transport-io"] }
 async-stream = "0.3"
 async-trait = "0.1"
 dotenvy = "0.15"

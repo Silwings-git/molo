@@ -1446,7 +1446,7 @@ mod tests {
     use crate::tool::{SharedState, ToolContext, ToolRegistry};
     use rmcp::model::{
         CallToolResponse, CallToolResult, ListToolsResult, PaginatedRequestParams,
-        ServerCapabilities, ServerInfo, Tool as RmcpTool,
+        ServerCapabilities, ServerConfig, Tool as RmcpTool,
     };
     use rmcp::service::{RequestContext, RoleServer};
     use rmcp::transport::stdio;
@@ -1758,8 +1758,8 @@ mod tests {
     }
 
     impl ServerHandler for FakeServer {
-        fn get_info(&self) -> ServerInfo {
-            ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
+        fn get_info(&self) -> ServerConfig {
+            ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
         }
 
         async fn list_tools(
