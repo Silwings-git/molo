@@ -410,8 +410,9 @@ mod openai_compatible {
         let err = provider.chat(text_request()).await.unwrap_err();
         assert!(matches!(
             err,
-            ProviderError::RateLimited { retry_after: Some(duration) }
-                if duration == Duration::from_secs(5)
+            ProviderError::Http(error)
+                if error.status == 429
+                    && error.retry_after == Some(Duration::from_secs(5))
         ));
 
         let api_body = r#"{"error":{"message":"bad auth","code":"invalid_api_key"}}"#;
@@ -423,11 +424,35 @@ mod openai_compatible {
         .await;
         let provider = OpenAiProvider::new(base_url, "sk-test", "mock-model");
         let err = provider.chat(text_request()).await.unwrap_err();
-        assert!(matches!(
-            err,
-            ProviderError::Api { status: 401, code: None, message }
-                if message.contains("bad auth")
-        ));
+        match err {
+            ProviderError::Http(error) => {
+                assert_eq!(error.status, 401);
+                assert_eq!(error.code.as_deref(), Some("invalid_api_key"));
+                assert!(error.message.contains("bad auth"));
+            }
+            other => panic!("expected Http error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn openai_oversized_error_body_is_truncated_not_response_too_large() {
+        let large_body = format!("<html><body>{}</body></html>", "x".repeat(70 * 1024));
+        let (base_url, _server) = serve_once(response(
+            "500 Internal Server Error",
+            &[("content-type", "text/html")],
+            &large_body,
+        ))
+        .await;
+        let provider = OpenAiProvider::new(base_url, "sk-test", "mock-model");
+        let err = provider.chat(text_request()).await.unwrap_err();
+        match err {
+            ProviderError::Http(error) => {
+                assert_eq!(error.status, 500);
+                assert!(error.message_truncated);
+                assert!(error.message.len() <= 2 * 1024);
+            }
+            other => panic!("expected Http error, got {other:?}"),
+        }
     }
 
     #[tokio::test]

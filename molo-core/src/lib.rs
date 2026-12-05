@@ -22,9 +22,9 @@ pub use effect::{
 pub use message::{ContentBlock, ImageContent, Message, ToolCall};
 pub use observability::{AgentEventRecord, EventSeverity, RedactionRecord};
 pub use provider::{
-    Backoff, ChatRequest, ChatResponse, FakeProvider, FakeReply, FinishReason, ModelOptions,
-    Provider, ProviderCapabilities, ProviderError, ProviderRequestContext, RetryPolicy,
-    RetryProvider, Retryable, StreamEvent, Usage,
+    Backoff, ChatRequest, ChatResponse, FakeProvider, FakeReply, FinishReason, HttpError,
+    ModelOptions, Provider, ProviderCapabilities, ProviderError, ProviderRequestContext,
+    RetryPolicy, RetryProvider, Retryable, StreamEvent, Usage,
 };
 pub use run::{Artifact, RunContext, RunMetadata, RunOutput, RunRequest, RunSummary, UserInput};
 pub use tokio_util::sync::CancellationToken;

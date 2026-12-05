@@ -533,7 +533,7 @@ pub struct ChatResponse {
 
 /// Why the model ended its reply.
 ///
-/// Common reasons are typed (Stop / Length); vendor-specific or
+/// Common reasons are typed (Stop / Length / ContentFilter); vendor-specific or
 /// framework-unknown reasons are surfaced via [`Other`](FinishReason::Other)
 /// carrying the vendor's raw string — users can recognize new reasons without
 /// waiting for a framework update. `#[non_exhaustive]` guarantees that adding
@@ -546,6 +546,8 @@ pub enum FinishReason {
     Stop,
     /// Truncated by hitting the max_tokens limit.
     Length,
+    /// The reply was blocked by the provider's content-safety policy.
+    ContentFilter,
     /// A vendor-specific or framework-unknown reason, carrying the vendor's
     /// raw string.
     Other(String),
@@ -601,6 +603,85 @@ pub enum StreamEvent {
     },
 }
 
+/// Structured HTTP error returned by a provider.
+///
+/// This preserves the provider's HTTP status and vendor error metadata while
+/// keeping the human-readable message safe to log: [`message`](Self::message)
+/// is sanitized (HTML tags stripped, whitespace/control characters collapsed)
+/// and length-bounded. It is not a verbatim copy of the response body.
+///
+/// The struct is `#[non_exhaustive]`: construct it with [`HttpError::new`] and
+/// the `with_*` builder methods so future additive fields do not break
+/// callers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct HttpError {
+    /// HTTP status code.
+    pub status: u16,
+    /// Vendor machine-readable error code, preserved verbatim when present
+    /// (for OpenAI-compatible APIs, `error.code`).
+    pub code: Option<String>,
+    /// Vendor error type, preserved verbatim when present (for
+    /// OpenAI-compatible APIs, `error.type`).
+    pub error_type: Option<String>,
+    /// Sanitized, length-bounded human-readable message.
+    pub message: String,
+    /// Whether [`message`](Self::message) was shortened by an error-body read
+    /// limit or a message-length limit.
+    ///
+    /// This flag only reports length truncation; even when it is `false`, the
+    /// message may have been sanitized (HTML stripped / whitespace
+    /// collapsed) and is not guaranteed to match the vendor's text exactly.
+    pub message_truncated: bool,
+    /// Wait duration parsed from the `Retry-After` header (numeric seconds or
+    /// an HTTP date), when present.
+    pub retry_after: Option<Duration>,
+}
+
+impl HttpError {
+    /// Creates an HTTP error with a status code and message.
+    ///
+    /// The caller is responsible for supplying a sanitized, length-bounded
+    /// message when constructing errors that may be logged.
+    ///
+    /// Vendor code / type / retry-after are absent until set with the
+    /// corresponding `with_*` method.
+    pub fn new(status: u16, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            code: None,
+            error_type: None,
+            message: message.into(),
+            message_truncated: false,
+            retry_after: None,
+        }
+    }
+
+    /// Sets the vendor machine-readable error code.
+    pub fn with_code(mut self, code: impl Into<String>) -> Self {
+        self.code = Some(code.into());
+        self
+    }
+
+    /// Sets the vendor error type.
+    pub fn with_error_type(mut self, error_type: impl Into<String>) -> Self {
+        self.error_type = Some(error_type.into());
+        self
+    }
+
+    /// Sets the parsed `Retry-After` duration.
+    pub fn with_retry_after(mut self, retry_after: Duration) -> Self {
+        self.retry_after = Some(retry_after);
+        self
+    }
+
+    /// Marks whether the message was shortened by a length limit.
+    pub fn with_message_truncated(mut self, truncated: bool) -> Self {
+        self.message_truncated = truncated;
+        self
+    }
+}
+
 /// Why a Provider call failed.
 ///
 /// The enum categories cover the cases that need distinguishing, with details
@@ -609,19 +690,34 @@ pub enum StreamEvent {
 /// categories in the future is not a breaking change.
 ///
 /// Error classification is the basis for retry decisions (see the `Default`
-/// judgment of [`Retryable`]): Network / Timeout / RateLimited are worth
-/// retrying, while `Api` is judged by status (5xx retried, 4xx not — retrying
-/// would not change the outcome). Local decode/protocol errors are distinct
-/// from vendor API errors and are not retried by default.
+/// judgment of [`Retryable`]): Network / Timeout are worth retrying; `Http`
+/// is judged by status (429 and 5xx retried, other 4xx not — retrying would
+/// not change the outcome). Local decode/protocol errors are distinct from
+/// vendor API errors and are not retried by default.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum ProviderError {
+    /// A non-success HTTP response from the vendor, including 429.
+    ///
+    /// Carries the complete vendor error metadata in one place; prefer the
+    /// [`status`](ProviderError::status) / [`code`](ProviderError::code) /
+    /// [`retry_after`](ProviderError::retry_after) accessors when callers only
+    /// need common fields.
+    #[error("http error (status {}): {}", .0.status, .0.message)]
+    Http(HttpError),
     /// A business/API error returned by the vendor (auth failure / invalid
     /// arguments, quota exhaustion, server error), carrying the HTTP status
     /// and optional vendor error code.
+    ///
+    /// Deprecated in favor of [`ProviderError::Http`]; retained for migration
+    /// compatibility until `0.8.0`.
     // No "provider " prefix: the type name already expresses the domain,
     // avoiding a double prefix when wrapped by AgentError::Provider
     // ("provider error: provider api error …").
+    #[deprecated(
+        since = "0.7.0",
+        note = "use ProviderError::Http(HttpError); `Api` will be removed in 0.8.0"
+    )]
     #[error("api error (status {status}): {message}")]
     Api {
         /// HTTP status code returned by the vendor.
@@ -643,6 +739,23 @@ pub enum ProviderError {
         /// Error description text.
         message: String,
     },
+    /// An error event delivered inside an established provider stream
+    /// (for example an SSE `error` event).
+    ///
+    /// Stream errors are not retried automatically: once part of the output
+    /// may have been delivered, replaying the request could duplicate or
+    /// corrupt the reply. The caller decides how to recover.
+    #[error("provider stream error: {message}")]
+    StreamError {
+        /// Vendor machine-readable error code, when present.
+        code: Option<String>,
+        /// Vendor error type, when present.
+        error_type: Option<String>,
+        /// Sanitized, length-bounded human-readable message.
+        message: String,
+        /// Whether the message was shortened by a length limit.
+        message_truncated: bool,
+    },
     /// Provider response body, SSE frame, or encoded payload could not be
     /// decoded.
     #[error("response decode error: {message}")]
@@ -653,13 +766,18 @@ pub enum ProviderError {
     /// Rate limited (HTTP 429): retrying is meaningful, and the default retry
     /// policy waits before retrying.
     ///
+    /// Deprecated in favor of [`ProviderError::Http`]; retained for migration
+    /// compatibility until `0.8.0`.
+    ///
     /// `retry_after`: the wait duration parsed from the vendor's
-    /// `Retry-After` response header (numeric seconds); `None` when absent
-    /// (HTTP date formats are not parsed).
+    /// `Retry-After` response header; `None` when absent.
+    #[deprecated(
+        since = "0.7.0",
+        note = "use ProviderError::Http(HttpError); `RateLimited` will be removed in 0.8.0"
+    )]
     #[error("rate limited")]
     RateLimited {
-        /// The wait duration indicated by the vendor (numeric seconds);
-        /// `None` when missing / not numeric.
+        /// The wait duration indicated by the vendor; `None` when missing.
         retry_after: Option<Duration>,
     },
     /// A network-layer failure (connection failure and other transport
@@ -667,7 +785,8 @@ pub enum ProviderError {
     ///
     /// Implementations map concrete transport errors (e.g. reqwest's) into
     /// carried text, so the error type does not depend on a concrete
-    /// implementation library's types.
+    /// implementation library's types. The carried text must be safe to log:
+    /// do not include request URLs with query strings or userinfo.
     #[error("network error: {0}")]
     Network(String),
     /// Request timeout, carrying the stage at which it occurred (see
@@ -690,6 +809,69 @@ pub enum ProviderError {
         /// Unsupported capability name.
         capability: &'static str,
     },
+}
+
+impl ProviderError {
+    /// Returns the HTTP status code associated with this error, if any.
+    ///
+    /// Legacy [`ProviderError::RateLimited`] maps to `429`. Non-HTTP errors
+    /// (network, timeout, decode, protocol, cancellation, and local limits)
+    /// return `None`.
+    pub fn status(&self) -> Option<u16> {
+        match self {
+            Self::Http(error) => Some(error.status),
+            #[allow(deprecated)]
+            Self::Api { status, .. } => Some(*status),
+            #[allow(deprecated)]
+            Self::RateLimited { .. } => Some(429),
+            _ => None,
+        }
+    }
+
+    /// Returns the vendor machine-readable error code, if any.
+    pub fn code(&self) -> Option<&str> {
+        match self {
+            Self::Http(error) => error.code.as_deref(),
+            Self::StreamError { code, .. } => code.as_deref(),
+            #[allow(deprecated)]
+            Self::Api { code, .. } => code.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// Returns the vendor error type, if any.
+    pub fn error_type(&self) -> Option<&str> {
+        match self {
+            Self::Http(error) => error.error_type.as_deref(),
+            Self::StreamError { error_type, .. } => error_type.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// Returns the parsed `Retry-After` hint, if any.
+    pub fn retry_after(&self) -> Option<Duration> {
+        match self {
+            Self::Http(error) => error.retry_after,
+            #[allow(deprecated)]
+            Self::RateLimited { retry_after } => *retry_after,
+            _ => None,
+        }
+    }
+
+    /// Whether this error represents an HTTP 429 rate limit.
+    ///
+    /// Covers [`ProviderError::Http`] with status 429 and the legacy
+    /// [`ProviderError::RateLimited`] / `Api { status: 429 }` variants.
+    pub fn is_rate_limited(&self) -> bool {
+        match self {
+            Self::Http(error) => error.status == 429,
+            #[allow(deprecated)]
+            Self::RateLimited { .. } => true,
+            #[allow(deprecated)]
+            Self::Api { status, .. } => *status == 429,
+            _ => false,
+        }
+    }
 }
 
 /// The stage at which a timeout occurred: one-to-one with
@@ -722,7 +904,33 @@ pub enum TimeoutStage {
 
 #[cfg(test)]
 mod tests {
-    use super::{ModelOptions, Usage};
+    use super::{HttpError, ModelOptions, ProviderError, Usage};
+    use std::time::Duration;
+
+    #[test]
+    fn provider_error_accessors_cover_http_and_legacy_variants() {
+        let error = ProviderError::Http(
+            HttpError::new(429, "slow down")
+                .with_code("rate_limit_exceeded")
+                .with_error_type("rate_limit_error")
+                .with_retry_after(Duration::from_secs(3))
+                .with_message_truncated(true),
+        );
+        assert_eq!(error.status(), Some(429));
+        assert_eq!(error.code(), Some("rate_limit_exceeded"));
+        assert_eq!(error.error_type(), Some("rate_limit_error"));
+        assert_eq!(error.retry_after(), Some(Duration::from_secs(3)));
+        assert!(error.is_rate_limited());
+
+        #[allow(deprecated)]
+        let legacy = ProviderError::RateLimited {
+            retry_after: Some(Duration::from_secs(1)),
+        };
+        assert_eq!(legacy.status(), Some(429));
+        assert_eq!(legacy.code(), None);
+        assert_eq!(legacy.retry_after(), Some(Duration::from_secs(1)));
+        assert!(legacy.is_rate_limited());
+    }
 
     #[test]
     fn usage_add_assign_sums_reported_cache_counts() {

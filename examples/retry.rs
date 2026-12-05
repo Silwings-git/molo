@@ -15,8 +15,8 @@
 //! Run: `cargo run --example retry`
 
 use molo::provider::{
-    Backoff, FakeProvider, FakeReply, OpenAiProvider, Provider, ProviderError, RetryPolicy,
-    RetryProvider, Retryable,
+    Backoff, FakeProvider, FakeReply, HttpError, OpenAiProvider, Provider, ProviderError,
+    RetryPolicy, RetryProvider, Retryable,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -25,7 +25,7 @@ use std::time::Duration;
 async fn default_policy_retries_rate_limited() {
     // Script: the first call is rate-limited, the second succeeds.
     let inner = Arc::new(FakeProvider::new([
-        FakeReply::Error(ProviderError::RateLimited { retry_after: None }),
+        FakeReply::Error(ProviderError::Http(HttpError::new(429, "rate limited"))),
         FakeReply::Text("retry succeeded".into()),
     ]));
     let provider = RetryProvider::new(inner.clone());
@@ -56,13 +56,11 @@ async fn custom_policy() {
             jitter: false,
         })
         // Custom decision: only retry rate limiting; network / 5xx give up immediately.
-        .with_retryable(Retryable::Custom(Arc::new(|e| {
-            matches!(e, ProviderError::RateLimited { .. })
-        })));
+        .with_retryable(Retryable::Custom(Arc::new(|e| e.is_rate_limited())));
 
     let inner = Arc::new(FakeProvider::new([
-        FakeReply::Error(ProviderError::RateLimited { retry_after: None }),
-        FakeReply::Error(ProviderError::RateLimited { retry_after: None }),
+        FakeReply::Error(ProviderError::Http(HttpError::new(429, "rate limited"))),
+        FakeReply::Error(ProviderError::Http(HttpError::new(429, "rate limited"))),
         FakeReply::Text("succeeded after two rate limits".into()),
     ]));
     let provider = RetryProvider::new(inner.clone()).with_policy(policy);

@@ -36,11 +36,11 @@ pub use molo_core::run::TypedRunOutput;
 pub use molo_core::{
     Artifact, Backoff, ChatRequest, ChatResponse, ContentBlock, DisplayFormat, DisplayOutput,
     EffectKind, EffectObservation, EffectOutput, EffectRequest, EffectSource, EffectStatus,
-    FakeProvider, FakeReply, FinishReason, ImageContent, Message, ModelOptions, Provider,
-    ProviderCapabilities, ProviderError, ProviderRequestContext, RetryPolicy, RetryProvider,
-    Retryable, RiskLevel, RunContext, RunMetadata, RunOutput, RunRequest, RunSummary, SharedState,
-    SideEffectLevel, StreamEvent, Tool, ToolCall, ToolContext, ToolError, ToolMemoryPolicy,
-    ToolNamespace, ToolNamespaceKind, ToolOutput, ToolPolicy, ToolResult, ToolSchema, ToolSource,
-    ToolTrustLevel, Usage, UserInput, async_trait,
+    FakeProvider, FakeReply, FinishReason, HttpError, ImageContent, Message, ModelOptions,
+    Provider, ProviderCapabilities, ProviderError, ProviderRequestContext, RetryPolicy,
+    RetryProvider, Retryable, RiskLevel, RunContext, RunMetadata, RunOutput, RunRequest,
+    RunSummary, SharedState, SideEffectLevel, StreamEvent, Tool, ToolCall, ToolContext, ToolError,
+    ToolMemoryPolicy, ToolNamespace, ToolNamespaceKind, ToolOutput, ToolPolicy, ToolResult,
+    ToolSchema, ToolSource, ToolTrustLevel, Usage, UserInput, async_trait,
 };
 pub use tool::{MissingTools, RegistryError, ToolRegistry};

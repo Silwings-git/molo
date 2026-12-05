@@ -2637,11 +2637,9 @@ mod tests {
 
     #[tokio::test]
     async fn runtime_returns_provider_error() {
-        let provider = FakeProvider::new([FakeReply::Error(ProviderError::Api {
-            status: 500,
-            code: None,
-            message: "provider down".to_string(),
-        })]);
+        let provider = FakeProvider::new([FakeReply::Error(ProviderError::Http(
+            molo_core::HttpError::new(500, "provider down"),
+        ))]);
         let harness = BasicHarness::noop();
         let runtime = HarnessRuntime::new(provider, harness);
         let err = runtime

@@ -230,9 +230,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // 4. Error injection: this round fails, and the Agent propagates the Provider error as-is.
-    let fake = FakeProvider::new([FakeReply::Error(ProviderError::RateLimited {
-        retry_after: None,
-    })]);
+    let fake = FakeProvider::new([FakeReply::Error(ProviderError::Http(molo::HttpError::new(
+        429,
+        "rate limited",
+    )))]);
     let mut agent = SimpleAgent::new(fake, ToolRegistry::new());
     match agent.run("ask a question").await {
         Err(AgentError::Provider(e)) => println!("4. error round: Agent propagated {e}"),

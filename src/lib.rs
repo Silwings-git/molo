@@ -213,9 +213,9 @@ pub use message_channel::{
 pub use molo_core::CancellationToken;
 pub use observability::{AgentEventRecord, EventSeverity, RedactionRecord};
 pub use provider::{
-    Backoff, ChatRequest, ChatResponse, FakeProvider, FakeReply, FinishReason, ModelOptions,
-    Provider, ProviderCapabilities, ProviderError, ProviderRequestContext, RetryPolicy,
-    RetryProvider, Retryable, StreamEvent, Usage,
+    Backoff, ChatRequest, ChatResponse, FakeProvider, FakeReply, FinishReason, HttpError,
+    ModelOptions, Provider, ProviderCapabilities, ProviderError, ProviderRequestContext,
+    RetryPolicy, RetryProvider, Retryable, StreamEvent, Usage,
 };
 #[cfg(feature = "openai")]
 pub use provider::{OpenAiProvider, StructuredOutputMode};

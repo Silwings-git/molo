@@ -435,6 +435,7 @@ impl Provider for Arc<FakeProvider> {
 mod tests {
     use super::*;
     use crate::message::Message;
+    use crate::provider::HttpError;
     use futures::StreamExt;
 
     #[tokio::test]
@@ -559,13 +560,13 @@ mod tests {
     #[tokio::test]
     async fn error_reply_passthrough_and_script_continues() {
         let fake = FakeProvider::new([
-            FakeReply::Error(ProviderError::RateLimited { retry_after: None }),
+            FakeReply::Error(ProviderError::Http(HttpError::new(429, "rate limited"))),
             FakeReply::Text("ok".into()),
         ]);
 
         // This turn fails: the error is returned as-is.
         let err = fake.chat(ChatRequest::default()).await.unwrap_err();
-        assert!(matches!(err, ProviderError::RateLimited { .. }));
+        assert!(matches!(err, ProviderError::Http(error) if error.status == 429));
 
         // The failed turn has been consumed; the next turn continues the
         // script.
@@ -639,22 +640,38 @@ mod tests {
 
     #[tokio::test]
     async fn stream_chat_error_reply_returns_err() {
+        let fake = FakeProvider::new([FakeReply::Error(ProviderError::Http(
+            HttpError::new(400, "boom").with_code("invalid_request"),
+        ))]);
+        // Boundary behavior consistent with chat: this turn's failure makes
+        // the method return Err directly.
+        match fake.stream_chat(ChatRequest::default()).await {
+            Err(ProviderError::Http(error)) => {
+                assert_eq!(error.status, 400);
+                assert_eq!(error.code.as_deref(), Some("invalid_request"));
+                assert_eq!(error.message, "boom");
+            }
+            Ok(_) => panic!("expected error"),
+            Err(other) => panic!("expected Http error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    #[allow(deprecated)]
+    async fn legacy_error_variants_remain_constructible_and_matchable() {
+        let fake = FakeProvider::new([FakeReply::Error(ProviderError::RateLimited {
+            retry_after: None,
+        })]);
+        let err = fake.chat(ChatRequest::default()).await.unwrap_err();
+        assert!(matches!(err, ProviderError::RateLimited { .. }));
+
         let fake = FakeProvider::new([FakeReply::Error(ProviderError::Api {
             status: 400,
             code: None,
             message: "boom".into(),
         })]);
-        // Boundary behavior consistent with chat: this turn's failure makes
-        // the method return Err directly.
-        match fake.stream_chat(ChatRequest::default()).await {
-            Err(ProviderError::Api {
-                status: 400,
-                code: None,
-                message: m,
-            }) => assert_eq!(m, "boom"),
-            Ok(_) => panic!("expected error"),
-            Err(other) => panic!("expected Api error, got {other:?}"),
-        }
+        let err = fake.chat(ChatRequest::default()).await.unwrap_err();
+        assert!(matches!(err, ProviderError::Api { status: 400, .. }));
     }
 
     #[tokio::test]

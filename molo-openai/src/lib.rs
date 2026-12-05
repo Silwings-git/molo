@@ -8,8 +8,8 @@ pub use molo_core::{message, provider, tool};
 
 use crate::message::{ContentBlock, Message, ToolCall};
 use crate::provider::{
-    ChatRequest, ChatResponse, FinishReason, ModelOptions, Provider, ProviderCapabilities,
-    ProviderError, ProviderRequestContext, StreamEvent, TimeoutStage, Usage,
+    ChatRequest, ChatResponse, FinishReason, HttpError, ModelOptions, Provider,
+    ProviderCapabilities, ProviderError, ProviderRequestContext, StreamEvent, TimeoutStage, Usage,
 };
 use crate::tool::ToolSchema;
 use async_trait::async_trait;
@@ -18,7 +18,7 @@ use futures::stream::{BoxStream, Stream, StreamExt, unfold};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// Provider implementation for OpenAI-compatible APIs.
 ///
@@ -37,6 +37,12 @@ use std::time::{Duration, Instant};
 /// on every received chunk and can only detect a "silent" connection; the
 /// total duration is a wall-clock deadline — only it can terminate an active
 /// but never-ending stream (an endpoint that keeps sending keep-alive lines).
+///
+/// Non-2xx responses are returned as
+/// [`ProviderError::Http`]: vendor
+/// code/type and `Retry-After` are preserved when present, while the message
+/// is sanitized and bounded before it reaches logs or callers. 429 responses
+/// are not classified by vendor-specific message text.
 ///
 /// # Examples
 ///
@@ -364,10 +370,16 @@ impl Provider for OpenAiProvider {
         })?;
         let status = resp.status();
         let headers = resp.headers().clone();
-        let body = read_response_body(resp).await?;
         if !status.is_success() {
-            return Err(map_status_error(status.as_u16(), &headers, &body));
+            let (body, body_truncated) = read_error_body(resp).await?;
+            return Err(map_status_error(
+                status.as_u16(),
+                &headers,
+                &body,
+                body_truncated,
+            ));
         }
+        let body = read_response_body(resp).await?;
 
         parse_response(&body)
     }
@@ -400,8 +412,13 @@ impl Provider for OpenAiProvider {
         let status = resp.status();
         let headers = resp.headers().clone();
         if !status.is_success() {
-            let body = read_response_body(resp).await?;
-            return Err(map_status_error(status.as_u16(), &headers, &body));
+            let (body, body_truncated) = read_error_body(resp).await?;
+            return Err(map_status_error(
+                status.as_u16(),
+                &headers,
+                &body,
+                body_truncated,
+            ));
         }
 
         let aggregator = Arc::new(Mutex::new(ToolCallAggregator::default()));
@@ -537,6 +554,37 @@ async fn read_response_body(resp: reqwest::Response) -> Result<String, ProviderE
     .await;
     match result {
         Ok(r) => r,
+        Err(_) => Err(ProviderError::Timeout(TimeoutStage::ResponseBody)),
+    }
+}
+
+/// Non-2xx response-body reading: read at most [`MAX_ERROR_BODY`] bytes and
+/// stop, marking the body as truncated instead of failing the whole error
+/// mapping.
+///
+/// The HTTP status and whatever error metadata arrived before the limit are
+/// still useful; turning an oversized error body into
+/// [`ProviderError::ResponseTooLarge`] would hide both.
+async fn read_error_body(resp: reqwest::Response) -> Result<(String, bool), ProviderError> {
+    let result = tokio::time::timeout(RESPONSE_BODY_TIMEOUT, async {
+        let mut stream = resp.bytes_stream();
+        let mut buf = Vec::new();
+        let mut truncated = false;
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(map_network_error)?;
+            let remaining = MAX_ERROR_BODY.saturating_sub(buf.len());
+            if chunk.len() > remaining {
+                buf.extend_from_slice(&chunk[..remaining]);
+                truncated = true;
+                break;
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        Ok((String::from_utf8_lossy(&buf).into_owned(), truncated))
+    })
+    .await;
+    match result {
+        Ok(result) => result,
         Err(_) => Err(ProviderError::Timeout(TimeoutStage::ResponseBody)),
     }
 }
@@ -713,6 +761,10 @@ const MAX_SSE_LINE: usize = 1 << 20;
 /// broken endpoint could exhaust memory (the total timeout only limits rate,
 /// not size).
 const MAX_RESPONSE_BODY: usize = 16 << 20;
+/// Maximum bytes read from a non-2xx error response body (64 KiB).
+const MAX_ERROR_BODY: usize = 64 * 1024;
+/// Maximum bytes kept in a sanitized error message (2 KiB).
+const MAX_ERROR_MESSAGE: usize = 2 * 1024;
 
 /// Takes one line from the front of the buffer (including its terminator);
 /// returns `None` when no complete line is buffered yet.
@@ -784,12 +836,22 @@ fn parse_sse_line(
     };
 
     // Vendor error chunk (the OpenAI streamed-error shape `{"error": {...}}`):
-    // parsed explicitly, then emitted as an Api error with the latch set.
+    // parsed explicitly, then emitted as a structured StreamError with the
+    // latch set.
     if let Some(error) = chunk.error {
+        let raw_message = error
+            .message
+            .as_ref()
+            .and_then(json_value_to_string)
+            .unwrap_or_else(|| "stream error without message".to_string());
+        let (message, message_truncated) = sanitize_error_message(&raw_message);
         return line_error(
             tool_calls,
-            ProviderError::Protocol {
-                message: format!("provider stream error: {}", error.message),
+            ProviderError::StreamError {
+                code: error.code.as_ref().and_then(json_value_to_string),
+                error_type: error.error_type.as_ref().and_then(json_value_to_string),
+                message,
+                message_truncated,
             },
         );
     }
@@ -857,6 +919,7 @@ fn map_finish_reason(reason: &str) -> FinishReason {
     match reason {
         "stop" | "tool_calls" => FinishReason::Stop,
         "length" => FinishReason::Length,
+        "content_filter" => FinishReason::ContentFilter,
         other => FinishReason::Other(other.to_string()),
     }
 }
@@ -1066,56 +1129,190 @@ fn map_network_error(e: reqwest::Error) -> ProviderError {
     if e.is_timeout() {
         ProviderError::Timeout(TimeoutStage::Transport)
     } else {
-        ProviderError::Network(e.to_string())
+        // reqwest errors may embed the full request URL (including query
+        // strings). Keep only the endpoint origin as diagnostic context and
+        // drop the URL before formatting the rest of the error.
+        let endpoint = e.url().map(|url| url.origin().ascii_serialization());
+        let detail = e.without_url().to_string();
+        let message = match endpoint {
+            Some(endpoint) => format!("{detail} ({endpoint})"),
+            None => detail,
+        };
+        ProviderError::Network(message)
     }
 }
 
-/// Non-success status codes → [`ProviderError`](crate::provider::ProviderError):
-/// 429 is split by vendor semantics — a message containing
-/// `insufficient_quota` (quota exhausted; retrying is pointless) goes to
-/// `Api`, other rate limits go to `RateLimited` carrying the wait parsed
-/// from the `Retry-After` header (numeric seconds);
-/// all other status codes are carried as `Api`.
+/// Parsed vendor error fields from a non-2xx response body.
+#[derive(Default)]
+struct ParsedErrorDetail {
+    code: Option<String>,
+    error_type: Option<String>,
+    message: Option<String>,
+}
+
+/// Non-success status codes → [`ProviderError::Http`].
+///
+/// Every non-2xx response (including 429) carries the complete HTTP metadata:
+/// status, vendor code/type, sanitized message, and parsed `Retry-After`.
+/// There is deliberately no vendor-specific classification here.
 fn map_status_error(
     status: u16,
     headers: &reqwest::header::HeaderMap,
     body: &str,
+    body_truncated: bool,
 ) -> ProviderError {
-    let message = extract_error_message(body);
-    if status == 429 && !message.contains("insufficient_quota") {
-        ProviderError::RateLimited {
-            retry_after: extract_retry_after(headers),
+    let detail = parse_error_detail(body).unwrap_or_default();
+    let raw_message = detail.message.unwrap_or_else(|| {
+        if body.is_empty() {
+            format!("provider returned an empty HTTP {status} error response")
+        } else {
+            body.to_string()
         }
-    } else {
-        ProviderError::Api {
-            status,
-            code: None,
-            message,
+    });
+    let (message, message_truncated) = sanitize_error_message(&raw_message);
+    let mut error =
+        HttpError::new(status, message).with_message_truncated(body_truncated || message_truncated);
+    if let Some(code) = detail.code {
+        error = error.with_code(code);
+    }
+    if let Some(error_type) = detail.error_type {
+        error = error.with_error_type(error_type);
+    }
+    if let Some(retry_after) = extract_retry_after(headers) {
+        error = error.with_retry_after(retry_after);
+    }
+    ProviderError::Http(error)
+}
+
+/// Parses a vendor error body across the common OpenAI-compatible shapes:
+///
+/// - `{"error": {"code": ..., "type": ..., "message": ...}}`
+/// - `{"error": "text"}`
+/// - top-level `{"code": ..., "type": ..., "message": ...}`
+fn parse_error_detail(body: &str) -> Option<ParsedErrorDetail> {
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    let mut detail = ParsedErrorDetail::default();
+    if let Some(error) = value.get("error") {
+        match error {
+            serde_json::Value::Object(object) => {
+                detail.code = object.get("code").and_then(json_value_to_string);
+                detail.error_type = object.get("type").and_then(json_value_to_string);
+                detail.message = object.get("message").and_then(json_value_to_string);
+            }
+            serde_json::Value::String(message) => detail.message = Some(message.clone()),
+            _ => {}
         }
+    }
+    if detail.code.is_none() {
+        detail.code = value.get("code").and_then(json_value_to_string);
+    }
+    if detail.error_type.is_none() {
+        detail.error_type = value.get("type").and_then(json_value_to_string);
+    }
+    if detail.message.is_none() {
+        detail.message = value.get("message").and_then(json_value_to_string);
+    }
+    Some(detail)
+}
+
+/// Converts a JSON string/number scalar to text; other JSON types are absent.
+fn json_value_to_string(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::String(value) => Some(value.clone()),
+        serde_json::Value::Number(value) => Some(value.to_string()),
+        _ => None,
     }
 }
 
-/// Parses the `Retry-After` response header (numeric seconds); HTTP date
-/// formats are not parsed (treated as None).
+/// Parses the `Retry-After` response header: numeric seconds or an HTTP date
+/// (RFC 7231). A date in the past yields a zero delay.
 fn extract_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
-    headers
+    let value = headers
         .get(reqwest::header::RETRY_AFTER)?
         .to_str()
         .ok()?
-        .trim()
-        .parse::<u64>()
-        .ok()
-        .map(Duration::from_secs)
+        .trim();
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Some(Duration::from_secs(seconds));
+    }
+    let retry_at = httpdate::parse_http_date(value).ok()?;
+    Some(
+        retry_at
+            .duration_since(SystemTime::now())
+            .unwrap_or(Duration::ZERO),
+    )
 }
 
-/// Extracts the vendor's error.message from an error response body; returns
-/// the body verbatim when extraction fails.
+/// Extracts the vendor's error message from an error response body and
+/// sanitizes it; falls back to the sanitized raw body when extraction fails.
 fn extract_error_message(body: &str) -> String {
-    serde_json::from_str::<OpenAiErrorBody>(body)
-        .ok()
-        .and_then(|body| body.error)
-        .map(|error| error.message)
-        .unwrap_or_else(|| body.to_string())
+    let raw = parse_error_detail(body)
+        .and_then(|detail| detail.message)
+        .unwrap_or_else(|| body.to_string());
+    sanitize_error_message(&raw).0
+}
+
+/// Sanitizes an error message and bounds it to [`MAX_ERROR_MESSAGE`] bytes.
+///
+/// HTML tags are stripped, whitespace/control characters are collapsed into
+/// single spaces, and truncation preserves UTF-8 character boundaries. The
+/// returned bool reports whether length truncation occurred.
+fn sanitize_error_message(input: &str) -> (String, bool) {
+    let cleaned = strip_html_and_collapse_whitespace(input);
+    truncate_error_message(&cleaned, MAX_ERROR_MESSAGE)
+}
+
+/// Best-effort HTML tag stripping plus whitespace/control-character collapse.
+fn strip_html_and_collapse_whitespace(input: &str) -> String {
+    let mut output = String::with_capacity(input.len().min(MAX_ERROR_MESSAGE));
+    let mut chars = input.chars().peekable();
+    let mut in_tag = false;
+    let mut pending_space = false;
+    while let Some(character) = chars.next() {
+        if in_tag {
+            if character == '>' {
+                in_tag = false;
+            }
+            continue;
+        }
+        if character == '<'
+            && chars
+                .peek()
+                .is_some_and(|next| next.is_ascii_alphabetic() || matches!(next, '/' | '!' | '?'))
+        {
+            in_tag = true;
+            continue;
+        }
+        if character.is_whitespace() || character.is_control() {
+            if !output.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        if pending_space {
+            output.push(' ');
+            pending_space = false;
+        }
+        output.push(character);
+    }
+    output
+}
+
+/// Truncates text to at most `max_bytes` bytes, appending an ellipsis and
+/// returning whether truncation happened.
+fn truncate_error_message(input: &str, max_bytes: usize) -> (String, bool) {
+    if input.len() <= max_bytes {
+        return (input.to_string(), false);
+    }
+    const ELLIPSIS: &str = "…";
+    let mut end = max_bytes.saturating_sub(ELLIPSIS.len());
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut output = String::with_capacity(end + ELLIPSIS.len());
+    output.push_str(&input[..end]);
+    output.push_str(ELLIPSIS);
+    (output, true)
 }
 
 /// Parses a vendor response into [`ChatResponse`](crate::provider::ChatResponse).
@@ -1604,7 +1801,16 @@ struct OpenAiStreamChunk {
 /// A vendor streamed error.
 #[derive(serde::Deserialize)]
 struct OpenAiStreamError {
-    message: String,
+    /// Human-readable error text; missing/null/non-scalar becomes a generic
+    /// fallback.
+    #[serde(default)]
+    message: Option<serde_json::Value>,
+    /// Vendor machine-readable code (string or number).
+    #[serde(default)]
+    code: Option<serde_json::Value>,
+    /// Vendor error type (string or number).
+    #[serde(default, rename = "type")]
+    error_type: Option<serde_json::Value>,
 }
 
 #[derive(serde::Deserialize)]
@@ -1658,17 +1864,6 @@ struct OpenAiFunctionChunk {
     arguments: Option<String>,
 }
 
-/// Error response body: { "error": { "message": "..." } }.
-#[derive(serde::Deserialize)]
-struct OpenAiErrorBody {
-    error: Option<OpenAiErrorDetail>,
-}
-
-#[derive(serde::Deserialize)]
-struct OpenAiErrorDetail {
-    message: String,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1676,15 +1871,27 @@ mod tests {
     use reqwest::header::{HeaderMap, RETRY_AFTER};
     use serde_json::json;
 
-    // —— 429 classification rules ——
+    // —— HTTP error mapping ——
+
+    fn http_error(error: ProviderError) -> HttpError {
+        match error {
+            ProviderError::Http(error) => error,
+            other => panic!("expected Http error, got {other:?}"),
+        }
+    }
 
     #[test]
-    fn status_429_quota_goes_to_api() {
-        // Quota exhausted (message contains insufficient_quota): a business
-        // error, not retried.
-        let body = r#"{"error":{"message":"You exceeded your current quota: insufficient_quota"}}"#;
-        let err = map_status_error(429, &HeaderMap::new(), body);
-        assert!(matches!(err, ProviderError::Api { status: 429, .. }));
+    fn status_429_preserves_quota_code_and_message_without_heuristic() {
+        // The old implementation guessed `insufficient_quota` from the
+        // message. The new mapping keeps it as ordinary vendor metadata.
+        let body = r#"{"error":{"code":"insufficient_quota","type":"insufficient_quota","message":"You exceeded your current quota"}}"#;
+        let error = http_error(map_status_error(429, &HeaderMap::new(), body, false));
+        assert_eq!(error.status, 429);
+        assert_eq!(error.code.as_deref(), Some("insufficient_quota"));
+        assert_eq!(error.error_type.as_deref(), Some("insufficient_quota"));
+        assert_eq!(error.message, "You exceeded your current quota");
+        assert_eq!(error.retry_after, None);
+        assert!(!error.message_truncated);
     }
 
     #[test]
@@ -1692,28 +1899,111 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(RETRY_AFTER, "5".parse().unwrap());
         let body = r#"{"error":{"message":"rate limit exceeded"}}"#;
-        let err = map_status_error(429, &headers, body);
-        assert!(matches!(
-            err,
-            ProviderError::RateLimited { retry_after: Some(d) } if d == Duration::from_secs(5)
-        ));
+        let error = http_error(map_status_error(429, &headers, body, false));
+        assert_eq!(error.status, 429);
+        assert_eq!(error.retry_after, Some(Duration::from_secs(5)));
     }
 
     #[test]
     fn status_429_without_retry_after_header() {
         let body = r#"{"error":{"message":"rate limit exceeded"}}"#;
-        let err = map_status_error(429, &HeaderMap::new(), body);
-        assert!(matches!(
-            err,
-            ProviderError::RateLimited { retry_after: None }
-        ));
+        let error = http_error(map_status_error(429, &HeaderMap::new(), body, false));
+        assert_eq!(error.retry_after, None);
     }
 
     #[test]
-    fn status_5xx_goes_to_api_with_status() {
+    fn status_5xx_goes_to_http_with_status() {
         let body = r#"{"error":{"message":"server overloaded"}}"#;
-        let err = map_status_error(503, &HeaderMap::new(), body);
-        assert!(matches!(err, ProviderError::Api { status: 503, .. }));
+        let error = http_error(map_status_error(503, &HeaderMap::new(), body, false));
+        assert_eq!(error.status, 503);
+        assert_eq!(error.message, "server overloaded");
+    }
+
+    #[test]
+    fn maps_numeric_vendor_code_and_error_type() {
+        let body = r#"{"error":{"code":4291,"type":"rate_limit_error","message":"slow down"}}"#;
+        let error = http_error(map_status_error(429, &HeaderMap::new(), body, false));
+        assert_eq!(error.code.as_deref(), Some("4291"));
+        assert_eq!(error.error_type.as_deref(), Some("rate_limit_error"));
+    }
+
+    #[test]
+    fn maps_error_string_and_top_level_shapes() {
+        let error = http_error(map_status_error(
+            502,
+            &HeaderMap::new(),
+            r#"{"error":"bad gateway"}"#,
+            false,
+        ));
+        assert_eq!(error.message, "bad gateway");
+
+        let error = http_error(map_status_error(
+            400,
+            &HeaderMap::new(),
+            r#"{"code":"E123","message":"invalid input"}"#,
+            false,
+        ));
+        assert_eq!(error.code.as_deref(), Some("E123"));
+        assert_eq!(error.message, "invalid input");
+    }
+
+    #[test]
+    fn sanitizes_html_and_bounds_error_message() {
+        let body = format!("<html><body>Oops<br>{}</body></html>", "x".repeat(4096));
+        let error = http_error(map_status_error(500, &HeaderMap::new(), &body, false));
+        assert!(!error.message.contains('<'));
+        assert!(error.message.len() <= MAX_ERROR_MESSAGE);
+        assert!(error.message_truncated);
+        assert!(error.message.ends_with('…'));
+    }
+
+    #[test]
+    fn parses_retry_after_http_date() {
+        let mut headers = HeaderMap::new();
+        let retry_at = SystemTime::now() + Duration::from_secs(5);
+        headers.insert(
+            RETRY_AFTER,
+            httpdate::fmt_http_date(retry_at).parse().unwrap(),
+        );
+        let error = http_error(map_status_error(
+            429,
+            &headers,
+            r#"{"error":{"message":"rate limit exceeded"}}"#,
+            false,
+        ));
+        let retry_after = error.retry_after.expect("HTTP-date must parse");
+        assert!(retry_after >= Duration::from_secs(3) && retry_after <= Duration::from_secs(6));
+    }
+
+    #[test]
+    fn empty_error_body_has_fallback_message() {
+        let error = http_error(map_status_error(503, &HeaderMap::new(), "", false));
+        assert!(error.message.contains("empty HTTP 503"));
+    }
+
+    #[test]
+    fn network_error_redacts_url_path_query_and_userinfo() {
+        // Build a reqwest error locally (invalid URL) and attach a sensitive
+        // URL manually, so the test does not depend on network access.
+        let err = reqwest::Client::new()
+            .get("http://[::1")
+            .build()
+            .unwrap_err()
+            .with_url(
+                reqwest::Url::parse(
+                    "http://user:secret@api.example.com:8080/private/path?token=secret",
+                )
+                .unwrap(),
+            );
+        match map_network_error(err) {
+            ProviderError::Network(message) => {
+                assert!(message.contains("api.example.com:8080"));
+                assert!(!message.contains("user:secret"));
+                assert!(!message.contains("private/path"));
+                assert!(!message.contains("token=secret"));
+            }
+            other => panic!("expected Network error, got {other:?}"),
+        }
     }
 
     #[test]
@@ -2368,15 +2658,19 @@ mod tests {
     }
 
     #[test]
+    fn maps_content_filter_finish_reason() {
+        let body = r#"{"choices":[{"message":{"role":"assistant","content":""},"finish_reason":"content_filter"}]}"#;
+        let response = parse_response(body).unwrap();
+        assert_eq!(response.finish_reason, FinishReason::ContentFilter);
+    }
+
+    #[test]
     fn maps_unknown_finish_reason_to_other() {
         // Vendor-specific reasons are surfaced as raw strings, never silently
         // dropped.
-        let body = r#"{"choices":[{"message":{"role":"assistant","content":""},"finish_reason":"content_filter"}]}"#;
+        let body = r#"{"choices":[{"message":{"role":"assistant","content":""},"finish_reason":"safety"}]}"#;
         let response = parse_response(body).unwrap();
-        assert_eq!(
-            response.finish_reason,
-            FinishReason::Other("content_filter".into())
-        );
+        assert_eq!(response.finish_reason, FinishReason::Other("safety".into()));
     }
 
     #[test]
@@ -2399,6 +2693,14 @@ mod tests {
     fn extracts_error_message() {
         let body = r#"{"error":{"message":"Incorrect API key","type":"invalid_request_error"}}"#;
         assert_eq!(extract_error_message(body), "Incorrect API key");
+    }
+
+    #[test]
+    fn extract_error_message_sanitizes_html() {
+        let body = "<html><body>Bad <b>gateway</b></body></html>";
+        let message = extract_error_message(body);
+        assert!(!message.contains('<'));
+        assert!(message.contains("Bad gateway"));
     }
 
     #[test]
@@ -2542,10 +2844,23 @@ mod tests {
 
     #[test]
     fn stream_extracts_provider_error() {
-        let line = r#"data: {"error":{"message":"rate limited"}}"#;
+        let line = r#"data: {"error":{"code":"rate_limit_exceeded","type":"rate_limit_error","message":"rate limited"}}"#;
         let events = parse_sse_line(line, &mut ToolCallAggregator::default());
         let err = events.into_iter().next().unwrap().unwrap_err();
-        assert!(err.to_string().contains("rate limited"));
+        match err {
+            ProviderError::StreamError {
+                code,
+                error_type,
+                message,
+                message_truncated,
+            } => {
+                assert_eq!(code.as_deref(), Some("rate_limit_exceeded"));
+                assert_eq!(error_type.as_deref(), Some("rate_limit_error"));
+                assert_eq!(message, "rate limited");
+                assert!(!message_truncated);
+            }
+            other => panic!("expected StreamError, got {other:?}"),
+        }
     }
 
     #[test]

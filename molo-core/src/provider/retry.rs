@@ -14,12 +14,14 @@
 //! # #[tokio::main]
 //! # async fn main() -> Result<(), molo::provider::ProviderError> {
 //! use molo::message::Message;
-//! use molo::provider::{FakeProvider, FakeReply, Provider, RetryProvider, ProviderError};
+//! use molo::provider::{
+//!     FakeProvider, FakeReply, HttpError, Provider, ProviderError, RetryProvider,
+//! };
 //!
 //! // Script: the first call is rate limited, the second succeeds — RetryProvider
 //! // retries automatically and the caller sees nothing.
 //! let inner = FakeProvider::new([
-//!     FakeReply::Error(ProviderError::RateLimited { retry_after: None }),
+//!     FakeReply::Error(ProviderError::Http(HttpError::new(429, "rate limited"))),
 //!     FakeReply::Text("hi".into()),
 //! ]);
 //! let provider = RetryProvider::new(inner);
@@ -232,9 +234,11 @@ fn random01() -> f64 {
 /// hand-written (a closure only prints its variant name).
 #[derive(Clone)]
 pub enum Retryable {
-    /// Default: Network / Timeout / RateLimited / Api (status >= 500);
-    /// 4xx (auth / invalid arguments / quota exhausted) are not retried —
-    /// retrying would not change the outcome.
+    /// Default: Network / Timeout / Http 429 / Http 5xx.
+    /// Other 4xx (auth / invalid arguments / quota exhausted) are not
+    /// retried — retrying would not change the outcome. Legacy
+    /// `RateLimited` and `Api` 5xx remain accepted during the deprecation
+    /// window.
     Default,
     /// Custom judgment (e.g. only retry rate limits, or exclude certain 4xx
     /// by message content).
@@ -259,14 +263,15 @@ impl PartialEq for Retryable {
 impl Retryable {
     fn is_retryable(&self, error: &ProviderError) -> bool {
         match self {
-            Self::Default => {
-                matches!(
-                    error,
-                    ProviderError::Network(_)
-                        | ProviderError::Timeout(_)
-                        | ProviderError::RateLimited { .. }
-                ) || matches!(error, ProviderError::Api { status, .. } if *status >= 500)
-            }
+            Self::Default => match error {
+                ProviderError::Network(_) | ProviderError::Timeout(_) => true,
+                ProviderError::Http(error) => error.status == 429 || error.status >= 500,
+                #[allow(deprecated)]
+                ProviderError::RateLimited { .. } => true,
+                #[allow(deprecated)]
+                ProviderError::Api { status, .. } => *status >= 500,
+                _ => false,
+            },
             Self::Custom(f) => f(error),
         }
     }
@@ -363,16 +368,11 @@ impl<I> RetryProvider<I> {
         if !self.policy.retryable.is_retryable(error) || attempts + 1 >= self.policy.max_attempts {
             return None;
         }
-        let delay = match (error, self.policy.respect_retry_after) {
+        let delay = match (self.policy.respect_retry_after, error.retry_after()) {
             // Retry-After cap: a broken endpoint may return an absurd value
             // (e.g. 136 years), and backoff's own `max` cap does not apply on
             // this path — cap at [`RETRY_AFTER_CAP`].
-            (
-                ProviderError::RateLimited {
-                    retry_after: Some(d),
-                },
-                true,
-            ) => (*d).min(RETRY_AFTER_CAP),
+            (true, Some(d)) => d.min(RETRY_AFTER_CAP),
             _ => self.policy.backoff.delay(attempts),
         };
         #[cfg(feature = "tracing")]
@@ -519,19 +519,15 @@ async fn sleep_with_context(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::provider::{FakeProvider, FakeReply};
+    use crate::provider::{FakeProvider, FakeReply, HttpError};
     use std::sync::Arc;
 
     fn rate_limited() -> ProviderError {
-        ProviderError::RateLimited { retry_after: None }
+        ProviderError::Http(HttpError::new(429, "rate limited"))
     }
 
     fn api(status: u16) -> ProviderError {
-        ProviderError::Api {
-            status,
-            code: None,
-            message: "boom".into(),
-        }
+        ProviderError::Http(HttpError::new(status, "boom"))
     }
 
     fn network() -> ProviderError {
@@ -575,7 +571,7 @@ mod tests {
         let inner = Arc::new(FakeProvider::new([FakeReply::Error(api(400))]));
         let provider = RetryProvider::new(inner.clone());
         let err = provider.chat(ChatRequest::default()).await.unwrap_err();
-        assert!(matches!(err, ProviderError::Api { status: 400, .. }));
+        assert!(matches!(err, ProviderError::Http(error) if error.status == 400));
         assert_eq!(inner.requests().len(), 1);
     }
 
@@ -607,9 +603,9 @@ mod tests {
     fn retry_after_capped_at_cap() {
         let provider = RetryProvider::new(FakeProvider::new([]));
         let delay = provider.retry_decision(
-            &ProviderError::RateLimited {
-                retry_after: Some(Duration::from_secs(3600)),
-            },
+            &ProviderError::Http(
+                HttpError::new(429, "rate limited").with_retry_after(Duration::from_secs(3600)),
+            ),
             0,
         );
         assert_eq!(delay, Some(RETRY_AFTER_CAP));
@@ -620,9 +616,9 @@ mod tests {
         // The vendor instructs a 1s wait: the policy prefers it over backoff;
         // the retry succeeds after the wait.
         let inner = Arc::new(FakeProvider::new([
-            FakeReply::Error(ProviderError::RateLimited {
-                retry_after: Some(Duration::from_millis(1)),
-            }),
+            FakeReply::Error(ProviderError::Http(
+                HttpError::new(429, "rate limited").with_retry_after(Duration::from_millis(1)),
+            )),
             FakeReply::Text("ok".into()),
         ]));
         let provider = RetryProvider::new(inner.clone());
@@ -641,9 +637,9 @@ mod tests {
         use std::time::Instant;
 
         let inner = Arc::new(FakeProvider::new([
-            FakeReply::Error(ProviderError::RateLimited {
-                retry_after: Some(Duration::from_millis(200)),
-            }),
+            FakeReply::Error(ProviderError::Http(
+                HttpError::new(429, "rate limited").with_retry_after(Duration::from_millis(200)),
+            )),
             FakeReply::Text("ok".into()),
         ]));
         let provider = RetryProvider::new(inner.clone()).with_policy(RetryPolicy {
@@ -674,7 +670,7 @@ mod tests {
         ]));
         let provider = RetryProvider::new(inner.clone()).with_policy(RetryPolicy {
             retryable: Retryable::Custom(Arc::new(
-                |e| matches!(e, ProviderError::Api { status, .. } if *status == 400),
+                |e| matches!(e, ProviderError::Http(error) if error.status == 400),
             )),
             ..Default::default()
         });
@@ -713,6 +709,32 @@ mod tests {
         };
         assert!(matches!(err, ProviderError::Network(_)));
         assert_eq!(inner.requests().len(), 1);
+    }
+
+    #[test]
+    fn legacy_api_and_rate_limited_still_participate_in_retry_decisions() {
+        let provider = RetryProvider::new(FakeProvider::new([]));
+        #[allow(deprecated)]
+        {
+            let legacy_rate_limited = ProviderError::RateLimited {
+                retry_after: Some(Duration::from_secs(1)),
+            };
+            assert!(provider.retry_decision(&legacy_rate_limited, 0).is_some());
+
+            let retryable_api = ProviderError::Api {
+                status: 503,
+                code: None,
+                message: "boom".into(),
+            };
+            assert!(provider.retry_decision(&retryable_api, 0).is_some());
+
+            let non_retryable_api = ProviderError::Api {
+                status: 400,
+                code: None,
+                message: "boom".into(),
+            };
+            assert!(provider.retry_decision(&non_retryable_api, 0).is_none());
+        }
     }
 
     #[test]
