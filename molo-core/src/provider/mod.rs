@@ -563,6 +563,11 @@ pub enum FinishReason {
 /// last success event on the stream; errors terminate the stream with an
 /// `Err` item, and no events are produced after the error item.
 ///
+/// A provider may additionally deliver [`StreamEvent::Custom`] items when the
+/// caller explicitly selects named server-sent events. They are side-band
+/// progress, not part of the reply: consumers that do not handle them must
+/// ignore them, and they never count as reply content or as termination.
+///
 /// The enum is `#[non_exhaustive]` (reserved for extension): matches must
 /// include a wildcard arm.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -600,6 +605,30 @@ pub enum StreamEvent {
         /// Token usage for this turn; `None` when the endpoint did not return
         /// it (`include_usage` off or unsupported by the endpoint).
         usage: Option<Usage>,
+    },
+    /// A named server-sent event selected by the caller.
+    ///
+    /// Only providers explicitly configured to accept named SSE events emit
+    /// this variant, and only for the exact names the caller registered (the
+    /// OpenAI-compatible provider exposes this through
+    /// `OpenAiProvider::with_custom_sse_events`). `data` is the event's JSON
+    /// payload, parsed once and delivered unchanged. It is not model content:
+    /// custom events never feed text, reasoning, tool-call, usage or
+    /// termination handling.
+    ///
+    /// Custom events may repeat (two identical `waiting` events are both
+    /// delivered) and may arrive before any model output. Consumers that do
+    /// not opt in to them should ignore this variant; the Agent runtime and
+    /// its aggregates do, so custom events never enter conversation history.
+    ///
+    /// Declared last so existing variants keep their enum ordinals for
+    /// non-self-describing serialization formats as well as their existing
+    /// JSON shapes.
+    Custom {
+        /// The SSE event name, exactly as sent by the server.
+        event: String,
+        /// The complete event data, parsed as JSON.
+        data: serde_json::Value,
     },
 }
 
@@ -904,7 +933,7 @@ pub enum TimeoutStage {
 
 #[cfg(test)]
 mod tests {
-    use super::{HttpError, ModelOptions, ProviderError, Usage};
+    use super::{FinishReason, HttpError, ModelOptions, ProviderError, StreamEvent, Usage};
     use std::time::Duration;
 
     #[test]
@@ -983,5 +1012,43 @@ mod tests {
 
         assert_eq!(options.temperature, Some(0.5));
         assert!(options.headers.is_empty());
+    }
+
+    /// Custom is an additive, externally tagged variant: it round-trips a
+    /// JSON payload unchanged, and the existing variants keep their wire
+    /// shapes.
+    #[test]
+    fn stream_event_custom_roundtrips_without_changing_existing_variants() {
+        let custom = StreamEvent::Custom {
+            event: "zephyr.queue".into(),
+            data: serde_json::json!({"status": "waiting", "position": 2}),
+        };
+        let encoded = serde_json::to_value(&custom).unwrap();
+        assert_eq!(
+            encoded,
+            serde_json::json!({
+                "Custom": {
+                    "event": "zephyr.queue",
+                    "data": {"status": "waiting", "position": 2}
+                }
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<StreamEvent>(encoded).unwrap(),
+            custom
+        );
+
+        assert_eq!(
+            serde_json::to_value(StreamEvent::Delta("hi".into())).unwrap(),
+            serde_json::json!({"Delta": "hi"})
+        );
+        assert_eq!(
+            serde_json::to_value(StreamEvent::Done {
+                reason: FinishReason::Stop,
+                usage: None,
+            })
+            .unwrap(),
+            serde_json::json!({"Done": {"reason": "Stop", "usage": null}})
+        );
     }
 }

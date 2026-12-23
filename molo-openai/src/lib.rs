@@ -16,7 +16,7 @@ use async_trait::async_trait;
 use base64::Engine;
 use futures::stream::{BoxStream, Stream, StreamExt, unfold};
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -37,6 +37,12 @@ use std::time::{Duration, Instant, SystemTime};
 /// on every received chunk and can only detect a "silent" connection; the
 /// total duration is a wall-clock deadline — only it can terminate an active
 /// but never-ending stream (an endpoint that keeps sending keep-alive lines).
+///
+/// Streaming can also opt in to named server-sent events with
+/// [`with_custom_sse_events`](OpenAiProvider::with_custom_sse_events):
+/// selected names are delivered as [`StreamEvent::Custom`] without changing
+/// model-output or terminal handling. The default empty whitelist keeps the
+/// legacy line-based parser.
 ///
 /// Non-2xx responses are returned as
 /// [`ProviderError::Http`]: vendor
@@ -81,6 +87,9 @@ pub struct OpenAiProvider {
     /// Transport shape for structured output (default
     /// [`StructuredOutputMode::Native`]).
     structured_mode: StructuredOutputMode,
+    /// Receive-side SSE event-name whitelist for [`StreamEvent::Custom`].
+    /// Empty means the legacy line-based parser (and no custom events).
+    custom_sse_events: Arc<BTreeSet<String>>,
 }
 
 /// Transport shape for structured output (an OpenAiProvider construction
@@ -129,6 +138,7 @@ impl std::fmt::Debug for OpenAiProvider {
             .field("idle_timeout", &self.idle_timeout)
             .field("stream_timeout", &self.stream_timeout)
             .field("structured_mode", &self.structured_mode)
+            .field("custom_sse_events", &self.custom_sse_events)
             .finish_non_exhaustive()
     }
 }
@@ -154,6 +164,7 @@ impl OpenAiProvider {
             idle_timeout: Duration::from_secs(60),
             stream_timeout: Duration::from_secs(1800),
             structured_mode: StructuredOutputMode::default(),
+            custom_sse_events: Arc::new(BTreeSet::new()),
         }
     }
 
@@ -206,6 +217,50 @@ impl OpenAiProvider {
     /// ```
     pub fn with_stream_timeout(mut self, timeout: Duration) -> Self {
         self.stream_timeout = timeout;
+        self
+    }
+
+    /// Replaces this instance's whitelist of custom SSE event names.
+    ///
+    /// The list is matched exactly and case-sensitively: there is no prefix
+    /// or wildcard matching, and duplicates are collapsed. An empty list (the
+    /// default) disables custom events and keeps the legacy line-based
+    /// OpenAI-compatible parsing, including `data:` lines without blank-line
+    /// terminators. With at least one name, the provider interprets the
+    /// response as a WHATWG server-sent event stream and delivers each
+    /// complete event whose name is listed as [`StreamEvent::Custom`] with
+    /// its `data` parsed once as JSON.
+    ///
+    /// The reserved event names `message` and `error` keep their protocol
+    /// meaning and are never delivered as custom events, even when listed.
+    /// Unlisted named events are ignored together with their data; they never
+    /// reach the ordinary Chat Completions parser. Custom events do not
+    /// change text, reasoning, tool-call, usage or termination handling, and
+    /// they do not alter the HTTP request: this is a receive-side setting
+    /// only. The setting is per provider instance, so different instances can
+    /// accept different names.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use molo_openai::OpenAiProvider;
+    ///
+    /// let provider = OpenAiProvider::new("https://api.example.com", "sk", "model")
+    ///     .with_custom_sse_events(["zephyr.queue"]);
+    /// # let _ = provider;
+    /// ```
+    pub fn with_custom_sse_events<I, S>(mut self, event_names: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        self.custom_sse_events = Arc::new(
+            event_names
+                .into_iter()
+                .map(|name| name.as_ref().to_owned())
+                .filter(|name| !name.is_empty())
+                .collect(),
+        );
         self
     }
 
@@ -422,12 +477,29 @@ impl Provider for OpenAiProvider {
         }
 
         let aggregator = Arc::new(Mutex::new(ToolCallAggregator::default()));
-        Ok(Box::pin(sse_stream(
-            resp.bytes_stream(),
-            self.idle_timeout,
-            self.stream_timeout,
-            aggregator,
-        )))
+        let custom_sse_events = Arc::clone(&self.custom_sse_events);
+        // An empty whitelist must keep the legacy line-based path byte for
+        // byte (streams whose `data:` lines are not followed by a blank line
+        // still work); the WHATWG event framing is enabled only when the
+        // caller explicitly selected at least one event name.
+        let stream: BoxStream<'static, Result<StreamEvent, ProviderError>> =
+            if custom_sse_events.is_empty() {
+                Box::pin(sse_stream(
+                    resp.bytes_stream(),
+                    self.idle_timeout,
+                    self.stream_timeout,
+                    aggregator,
+                ))
+            } else {
+                Box::pin(sse_stream_with_custom(
+                    resp.bytes_stream(),
+                    self.idle_timeout,
+                    self.stream_timeout,
+                    aggregator,
+                    custom_sse_events,
+                ))
+            };
+        Ok(stream)
     }
 
     async fn stream_chat_with_context(
@@ -652,6 +724,299 @@ fn sse_stream(
         )
 }
 
+/// One complete server-sent event: the `event:` field value (empty means the
+/// default `message` type) and its `data` lines joined with `\n`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SseFrame {
+    event: String,
+    data: String,
+}
+
+/// Leading UTF-8 byte-order mark, stripped only at the start of a stream.
+const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
+
+/// Cumulative limit for one event's joined `data` payload (1 MiB, including
+/// the `\n` inserted between multiple `data:` lines); exceeding it is a size
+/// error and terminates the stream.
+const MAX_SSE_EVENT_DATA: usize = 1 << 20;
+
+/// Incremental WHATWG server-sent event framing decoder.
+///
+/// Handles arbitrary chunk splits (including a split UTF-8 character, a split
+/// CRLF, and several events per chunk), LF / CRLF / CR line endings, and one
+/// leading UTF-8 BOM. A blank line dispatches the accumulated event; an event
+/// without a `data` field is not dispatched; comment lines and `id` / `retry`
+/// / unknown fields are ignored. Incomplete input at EOF is simply discarded
+/// by the caller (no final frame is synthesized).
+struct SseFrameDecoder {
+    /// Small prefix buffer used until the optional stream-start BOM is
+    /// resolved.
+    start: Vec<u8>,
+    at_start: bool,
+    line: Vec<u8>,
+    event: String,
+    data: String,
+    has_data: bool,
+    /// The byte before the current position was a CR that produced a line;
+    /// an immediately following LF belongs to the same CRLF terminator.
+    skip_lf: bool,
+}
+
+impl SseFrameDecoder {
+    fn new() -> Self {
+        Self {
+            start: Vec::new(),
+            at_start: true,
+            line: Vec::new(),
+            event: String::new(),
+            data: String::new(),
+            has_data: false,
+            skip_lf: false,
+        }
+    }
+
+    /// Feeds bytes to the decoder. Returns every frame completed before a
+    /// framing error together with that error, so already-complete events are
+    /// still delivered before the stream terminates.
+    fn push(&mut self, bytes: &[u8]) -> (Vec<SseFrame>, Option<ProviderError>) {
+        let mut frames = Vec::new();
+        if self.at_start {
+            let mut combined = std::mem::take(&mut self.start);
+            combined.extend_from_slice(bytes);
+            if combined.starts_with(UTF8_BOM) {
+                self.at_start = false;
+                let error = self.feed(&combined[UTF8_BOM.len()..], &mut frames).err();
+                return (frames, error);
+            } else if combined.len() < UTF8_BOM.len() && UTF8_BOM.starts_with(&combined) {
+                // Not enough bytes to decide yet: wait for the next chunk.
+                self.start = combined;
+                return (frames, None);
+            } else {
+                self.at_start = false;
+                let error = self.feed(&combined, &mut frames).err();
+                return (frames, error);
+            }
+        }
+        let error = self.feed(bytes, &mut frames).err();
+        (frames, error)
+    }
+
+    fn feed(&mut self, bytes: &[u8], frames: &mut Vec<SseFrame>) -> Result<(), ProviderError> {
+        let mut index = 0;
+        while index < bytes.len() {
+            let byte = bytes[index];
+            if self.skip_lf {
+                self.skip_lf = false;
+                if byte == b'\n' {
+                    index += 1;
+                    continue;
+                }
+            }
+            match byte {
+                b'\r' => {
+                    index += 1;
+                    self.skip_lf = true;
+                    self.finish_line(frames)?;
+                }
+                b'\n' => {
+                    index += 1;
+                    self.finish_line(frames)?;
+                }
+                _ => {
+                    let start = index;
+                    while index < bytes.len() && bytes[index] != b'\r' && bytes[index] != b'\n' {
+                        index += 1;
+                    }
+                    let segment = &bytes[start..index];
+                    if self.line.len() + segment.len() > MAX_SSE_LINE {
+                        return Err(limit_error(MAX_SSE_LINE));
+                    }
+                    self.line.extend_from_slice(segment);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_line(&mut self, frames: &mut Vec<SseFrame>) -> Result<(), ProviderError> {
+        let line_bytes = std::mem::take(&mut self.line);
+        let line = String::from_utf8_lossy(&line_bytes).into_owned();
+        self.handle_line(&line, frames)
+    }
+
+    fn handle_line(&mut self, line: &str, frames: &mut Vec<SseFrame>) -> Result<(), ProviderError> {
+        if line.is_empty() {
+            if self.has_data {
+                frames.push(SseFrame {
+                    event: std::mem::take(&mut self.event),
+                    data: std::mem::take(&mut self.data),
+                });
+            } else {
+                self.event.clear();
+            }
+            self.has_data = false;
+            return Ok(());
+        }
+        if line.starts_with(':') {
+            return Ok(());
+        }
+        let (field, value) = match line.split_once(':') {
+            Some((field, value)) => (field, value.strip_prefix(' ').unwrap_or(value)),
+            None => (line, ""),
+        };
+        match field {
+            "event" => self.event = value.to_string(),
+            "data" => {
+                let separator = usize::from(self.has_data);
+                let new_len = self.data.len() + separator + value.len();
+                if new_len > MAX_SSE_EVENT_DATA {
+                    return Err(limit_error(MAX_SSE_EVENT_DATA));
+                }
+                if self.has_data {
+                    self.data.push('\n');
+                }
+                self.data.push_str(value);
+                self.has_data = true;
+            }
+            // `id`, `retry` and unknown fields have no effect: in particular
+            // `retry` never triggers a reconnect.
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+/// WHATWG-style SSE event stream: frame bytes into complete events with the
+/// same idle / total-duration timeouts as [`sse_lines`].
+///
+/// Frames are yielded as soon as their terminating blank line arrives; a
+/// pending (incomplete) event at EOF is discarded rather than dispatched.
+/// After a framing error (timeout / over-limit / network drop) the stream
+/// terminates.
+fn sse_events(
+    chunks: impl Stream<Item = Result<impl AsRef<[u8]>, reqwest::Error>> + Unpin,
+    idle_timeout: Duration,
+    stream_timeout: Duration,
+) -> impl Stream<Item = Result<SseFrame, ProviderError>> {
+    let deadline = Instant::now() + stream_timeout;
+    unfold(
+        (
+            chunks,
+            SseFrameDecoder::new(),
+            VecDeque::new(),
+            None::<ProviderError>,
+            false,
+            deadline,
+        ),
+        move |(mut chunks, mut decoder, mut pending, mut pending_error, terminated, deadline)| async move {
+            loop {
+                // Complete frames already decoded are delivered before any
+                // further read or deadline check (no false kills).
+                if let Some(frame) = pending.pop_front() {
+                    return Some((
+                        Ok(frame),
+                        (
+                            chunks,
+                            decoder,
+                            pending,
+                            pending_error,
+                            terminated,
+                            deadline,
+                        ),
+                    ));
+                }
+                if let Some(error) = pending_error.take() {
+                    return Some((Err(error), (chunks, decoder, pending, None, true, deadline)));
+                }
+                if terminated {
+                    return None;
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    return Some((
+                        Err(ProviderError::Timeout(TimeoutStage::StreamTotal)),
+                        (chunks, decoder, pending, None, true, deadline),
+                    ));
+                }
+                // Never wait past the fixed total deadline: when the total
+                // budget is shorter than the idle timeout, cap this read at
+                // the remaining budget and report StreamTotal when it fires.
+                let remaining = deadline.saturating_duration_since(now);
+                let waiting_on_total = remaining <= idle_timeout;
+                let wait = idle_timeout.min(remaining);
+                let next = match tokio::time::timeout(wait, chunks.next()).await {
+                    Ok(next) => next,
+                    Err(_) => {
+                        let stage = if waiting_on_total {
+                            TimeoutStage::StreamTotal
+                        } else {
+                            TimeoutStage::Idle
+                        };
+                        return Some((
+                            Err(ProviderError::Timeout(stage)),
+                            (chunks, decoder, pending, None, true, deadline),
+                        ));
+                    }
+                };
+                match next {
+                    Some(Ok(bytes)) => {
+                        let (frames, error) = decoder.push(bytes.as_ref());
+                        pending.extend(frames);
+                        pending_error = error;
+                    }
+                    Some(Err(error)) => {
+                        return Some((
+                            Err(map_network_error(error)),
+                            (chunks, decoder, pending, None, true, deadline),
+                        ));
+                    }
+                    // EOF: an unterminated event / line is discarded.
+                    None => return None,
+                }
+            }
+        },
+    )
+}
+
+/// SSE pipeline used when the provider has a non-empty custom-event
+/// whitelist: WHATWG event framing → ordinary / custom dispatch → aggregate,
+/// then the same EOF Done fallback as [`sse_stream`].
+fn sse_stream_with_custom(
+    chunks: impl Stream<Item = Result<impl AsRef<[u8]>, reqwest::Error>> + Unpin,
+    idle_timeout: Duration,
+    stream_timeout: Duration,
+    aggregator: Arc<Mutex<ToolCallAggregator>>,
+    custom_events: Arc<BTreeSet<String>>,
+) -> impl Stream<Item = Result<StreamEvent, ProviderError>> {
+    let tail = aggregator.clone();
+    sse_events(chunks, idle_timeout, stream_timeout)
+        .map(move |frame| {
+            let mut agg = aggregator.lock().expect("SSE aggregator lock poisoned");
+            // After Done or an error no further events are produced: an error
+            // also drops the stashed Done (the aggregator latch), so a
+            // success terminal event can never follow an error.
+            if agg.finished || agg.errored {
+                return Vec::new();
+            }
+            match frame {
+                Ok(frame) => parse_sse_event(&frame, &mut agg, &custom_events),
+                Err(error) => {
+                    agg.set_errored();
+                    vec![Err(error)]
+                }
+            }
+        })
+        .flat_map(futures::stream::iter)
+        .chain(
+            futures::stream::once(async move {
+                tail.lock()
+                    .expect("SSE aggregator lock poisoned")
+                    .flush_done()
+            })
+            .flat_map(futures::stream::iter),
+        )
+}
+
 /// Splits the byte stream into lines on `\n`; lines spanning chunks are
 /// joined automatically.
 ///
@@ -704,17 +1069,28 @@ fn sse_lines(
                 // Total duration budget: an active but never-ending stream
                 // is killed when it expires (idle is reset by every chunk;
                 // this is the only fallback).
-                if Instant::now() >= deadline {
+                let now = Instant::now();
+                if now >= deadline {
                     return Some((
                         Err(ProviderError::Timeout(TimeoutStage::StreamTotal)),
                         (chunks, buf, true, deadline),
                     ));
                 }
-                let next = match tokio::time::timeout(idle_timeout, chunks.next()).await {
+                // Cap the read at the fixed total budget so a long idle
+                // timeout cannot keep waiting past the stream deadline.
+                let remaining = deadline.saturating_duration_since(now);
+                let waiting_on_total = remaining <= idle_timeout;
+                let wait = idle_timeout.min(remaining);
+                let next = match tokio::time::timeout(wait, chunks.next()).await {
                     Ok(next) => next,
                     Err(_) => {
+                        let stage = if waiting_on_total {
+                            TimeoutStage::StreamTotal
+                        } else {
+                            TimeoutStage::Idle
+                        };
                         return Some((
-                            Err(ProviderError::Timeout(TimeoutStage::Idle)),
+                            Err(ProviderError::Timeout(stage)),
                             (chunks, buf, true, deadline),
                         ));
                     }
@@ -806,12 +1182,11 @@ fn parse_sse_line(
     line: &str,
     tool_calls: &mut ToolCallAggregator,
 ) -> Vec<Result<StreamEvent, ProviderError>> {
-    let mut events = Vec::new();
     if line.is_empty() || line.starts_with(':') {
-        return events;
+        return Vec::new();
     }
     let Some(data) = line.strip_prefix("data:") else {
-        return events;
+        return Vec::new();
     };
     let data = data.trim_start();
     if data == "[DONE]" {
@@ -834,6 +1209,140 @@ fn parse_sse_line(
             );
         }
     };
+
+    parse_stream_chunk(chunk, tool_calls)
+}
+
+/// Dispatches one complete WHATWG-framed SSE event.
+///
+/// The default / empty event name and `message` keep the ordinary Chat
+/// Completions semantics (including `[DONE]`); `error` keeps its protocol
+/// error handling; any other name is delivered as [`StreamEvent::Custom`]
+/// only when it is exactly listed in `custom_events`. Unlisted named events
+/// are ignored unless their name is a reserved protocol name, and their data
+/// never reaches the ordinary parser. No named event can terminate the
+/// stream: only `[DONE]` in a default / `message` frame can.
+fn parse_sse_event(
+    frame: &SseFrame,
+    tool_calls: &mut ToolCallAggregator,
+    custom_events: &BTreeSet<String>,
+) -> Vec<Result<StreamEvent, ProviderError>> {
+    match frame.event.as_str() {
+        "" | "message" => {
+            if frame.data == "[DONE]" {
+                let events = tool_calls.flush_done();
+                tool_calls.finished = true;
+                return events;
+            }
+            let chunk = match serde_json::from_str::<OpenAiStreamChunk>(&frame.data) {
+                Ok(chunk) => chunk,
+                Err(_) => {
+                    // The enabled framing path never echoes the raw payload
+                    // into errors or logs.
+                    return line_error(
+                        tool_calls,
+                        ProviderError::Decode {
+                            message: "invalid stream event JSON".to_string(),
+                        },
+                    );
+                }
+            };
+            parse_stream_chunk(chunk, tool_calls)
+        }
+        "error" => parse_sse_error_event(&frame.data, tool_calls),
+        name if custom_events.contains(name) => {
+            match serde_json::from_str::<serde_json::Value>(&frame.data) {
+                Ok(data) => {
+                    if tool_calls.errored {
+                        Vec::new()
+                    } else {
+                        vec![Ok(StreamEvent::Custom {
+                            event: name.to_string(),
+                            data,
+                        })]
+                    }
+                }
+                Err(_) => line_error(
+                    tool_calls,
+                    ProviderError::Decode {
+                        message: "invalid JSON in custom SSE event".to_string(),
+                    },
+                ),
+            }
+        }
+        // Unknown named events are ignored as a whole: their data is never
+        // handed to the ordinary OpenAI parser and cannot fake content or
+        // termination.
+        _ => Vec::new(),
+    }
+}
+
+/// Handles a named `error` event.
+///
+/// Preserves the streamed OpenAI error shape (`{"error": {...}}`) and also
+/// accepts the common vendor-named-error shape with top-level `message` /
+/// `code` / `type`. Such a frame becomes [`ProviderError::StreamError`] (not
+/// a custom event), sets the error latch, and never terminates successfully.
+fn parse_sse_error_event(
+    data: &str,
+    tool_calls: &mut ToolCallAggregator,
+) -> Vec<Result<StreamEvent, ProviderError>> {
+    let value: serde_json::Value = match serde_json::from_str(data) {
+        Ok(value) => value,
+        Err(_) => {
+            return line_error(
+                tool_calls,
+                ProviderError::Decode {
+                    message: "invalid JSON in stream error event".to_string(),
+                },
+            );
+        }
+    };
+
+    // A named `error` event is error-only. It must never reach the ordinary
+    // chunk handler, which could otherwise emit content / tool calls or stash
+    // a finish reason and let a named frame forge model output or termination.
+    let detail = parse_error_detail(data).unwrap_or_default();
+    let has_error_member = value.get("error").is_some_and(|error| !error.is_null());
+    let has_detail =
+        detail.message.is_some() || detail.code.is_some() || detail.error_type.is_some();
+    if has_error_member || has_detail {
+        let raw_message = detail
+            .message
+            .unwrap_or_else(|| "stream error without message".to_string());
+        let (message, message_truncated) = sanitize_error_message(&raw_message);
+        return line_error(
+            tool_calls,
+            ProviderError::StreamError {
+                code: detail.code,
+                error_type: detail.error_type,
+                message,
+                message_truncated,
+            },
+        );
+    }
+
+    // Valid JSON with no recognizable vendor error fields is still an
+    // `error` protocol frame, not model output: surface a generic StreamError
+    // (never echo the payload and never aggregate it).
+    line_error(
+        tool_calls,
+        ProviderError::StreamError {
+            code: None,
+            error_type: None,
+            message: "stream error without message".to_string(),
+            message_truncated: false,
+        },
+    )
+}
+
+/// Handles one decoded OpenAI stream chunk: vendor error, stashed usage,
+/// content / reasoning fragments, tool-call aggregation and finish_reason.
+fn parse_stream_chunk(
+    chunk: OpenAiStreamChunk,
+    tool_calls: &mut ToolCallAggregator,
+) -> Vec<Result<StreamEvent, ProviderError>> {
+    let mut events = Vec::new();
 
     // Vendor error chunk (the OpenAI streamed-error shape `{"error": {...}}`):
     // parsed explicitly, then emitted as a structured StreamError with the
@@ -1868,6 +2377,7 @@ struct OpenAiFunctionChunk {
 mod tests {
     use super::*;
     use crate::message::ImageContent;
+    use molo_core::run::RunContext;
     use reqwest::header::{HeaderMap, RETRY_AFTER};
     use serde_json::json;
 
@@ -3695,5 +4205,1323 @@ mod tests {
         // Terminates after Err: the partial buffered line is not produced;
         // the stream ends.
         assert!(stream.next().await.is_none());
+    }
+
+    // —— custom named SSE events ——
+
+    fn custom_names(names: &[&str]) -> Arc<BTreeSet<String>> {
+        Arc::new(names.iter().map(|name| (*name).to_string()).collect())
+    }
+
+    fn fixed_chunks(bytes: &[u8], size: usize) -> Vec<Vec<u8>> {
+        bytes.chunks(size).map(|chunk| chunk.to_vec()).collect()
+    }
+
+    fn one_byte_chunks(bytes: &[u8]) -> Vec<Vec<u8>> {
+        bytes.iter().map(|byte| vec![*byte]).collect()
+    }
+
+    async fn custom_events_from_chunks(
+        chunks: Vec<Vec<u8>>,
+        names: &[&str],
+    ) -> Vec<Result<StreamEvent, ProviderError>> {
+        let aggregator = Arc::new(Mutex::new(ToolCallAggregator::default()));
+        let stream = sse_stream_with_custom(
+            futures::stream::iter(chunks.into_iter().map(Ok::<Vec<u8>, reqwest::Error>)),
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+            aggregator,
+            custom_names(names),
+        );
+        Box::pin(stream).collect().await
+    }
+
+    async fn custom_events(input: &str, names: &[&str]) -> Vec<Result<StreamEvent, ProviderError>> {
+        custom_events_from_chunks(vec![input.as_bytes().to_vec()], names).await
+    }
+
+    fn ok_events(events: Vec<Result<StreamEvent, ProviderError>>) -> Vec<StreamEvent> {
+        events
+            .into_iter()
+            .map(|event| event.expect("test stream must not produce an error"))
+            .collect()
+    }
+
+    fn waiting() -> StreamEvent {
+        StreamEvent::Custom {
+            event: "zephyr.queue".into(),
+            data: json!({"status": "waiting", "position": 2}),
+        }
+    }
+
+    fn running() -> StreamEvent {
+        StreamEvent::Custom {
+            event: "zephyr.queue".into(),
+            data: json!({"status": "running"}),
+        }
+    }
+
+    /// The full acceptance sample: duplicate progress is delivered twice,
+    /// exactly one Done carries the trailing usage, and content is only `OK`.
+    #[tokio::test]
+    async fn custom_sse_acceptance_sample_is_delivered_in_order() {
+        let input = concat!(
+            "event: zephyr.queue\n",
+            "data: {\"status\":\"waiting\",\"position\":2}\n",
+            "\n",
+            "event: zephyr.queue\n",
+            "data: {\"status\":\"waiting\",\"position\":2}\n",
+            "\n",
+            "event: zephyr.queue\n",
+            "data: {\"status\":\"running\"}\n",
+            "\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"OK\"},\"finish_reason\":null}]}\n",
+            "\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n",
+            "\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1,\"total_tokens\":11}}\n",
+            "\n",
+            "data: [DONE]\n",
+            "\n",
+        );
+
+        let events = ok_events(custom_events(input, &["zephyr.queue"]).await);
+        assert_eq!(
+            events,
+            vec![
+                waiting(),
+                waiting(),
+                running(),
+                StreamEvent::Delta("OK".into()),
+                StreamEvent::Done {
+                    reason: FinishReason::Stop,
+                    usage: Some(Usage::new(10, 1)),
+                },
+            ]
+        );
+        let usage = match events.last().unwrap() {
+            StreamEvent::Done { usage, .. } => usage.unwrap(),
+            other => panic!("expected Done, got {other:?}"),
+        };
+        assert_eq!(usage.total_tokens, 11);
+        let text: String = events
+            .iter()
+            .filter_map(|event| match event {
+                StreamEvent::Delta(delta) => Some(delta.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, "OK");
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, StreamEvent::Done { .. }))
+                .count(),
+            1
+        );
+    }
+
+    /// LF / CRLF / CR, a leading BOM, UTF-8 (Chinese) and every line
+    /// terminator may be split arbitrarily across network chunks.
+    #[tokio::test]
+    async fn custom_sse_framing_survives_byte_by_byte_chunks() {
+        let input = "\u{feff}event: zephyr.queue\r\n\
+data: {\"status\":\"等待中\",\"position\":2}\r\n\
+\r\n\
+event: zephyr.queue\r\
+data: {\"status\":\"running\"}\r\
+\r\
+data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"OK\"}}]}\n\
+\n\
+data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\
+\n\
+data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1,\"total_tokens\":11}}\n\
+\n\
+data: [DONE]\n\
+\n";
+        let bytes = input.as_bytes();
+        let expected = vec![
+            StreamEvent::Custom {
+                event: "zephyr.queue".into(),
+                data: json!({"status": "等待中", "position": 2}),
+            },
+            running(),
+            StreamEvent::Delta("OK".into()),
+            StreamEvent::Done {
+                reason: FinishReason::Stop,
+                usage: Some(Usage::new(10, 1)),
+            },
+        ];
+        for chunks in [
+            vec![bytes.to_vec()],
+            one_byte_chunks(bytes),
+            fixed_chunks(bytes, 3),
+            fixed_chunks(bytes, 7),
+        ] {
+            assert_eq!(
+                ok_events(custom_events_from_chunks(chunks, &["zephyr.queue"]).await),
+                expected
+            );
+        }
+    }
+
+    /// Comments, `id`, `retry`, unknown fields and empty events are inert;
+    /// field order is free and the last `event:` wins; multiple `data:` lines
+    /// are joined with `\n` and parsed once; exactly one leading space is
+    /// removed; the event name is reset after every blank line.
+    #[tokio::test]
+    async fn custom_sse_fields_comments_multiline_and_name_reset() {
+        let input = concat!(
+            ": keep-alive\n",
+            "id: 7\n",
+            "retry: 1000\n",
+            "foo: bar\n",
+            "event: old.name\n",
+            "event: zephyr.queue\n",
+            "data: {\"status\":\"waiting\",\n",
+            ": a comment inside the event does not reset its data\n",
+            "data: \"position\":2}\n",
+            "\n",
+            ": another comment\n",
+            "\n",
+            "event: zephyr.queue\n",
+            "data:  \" x\"\n",
+            "\n",
+            "data: {\"reordered\":true}\n",
+            "event: zephyr.queue\n",
+            "\n",
+            "event: empty.only\n",
+            "\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"OK\"},\"finish_reason\":\"stop\"}]}\n",
+            "\n",
+            "data: [DONE]\n",
+            "\n",
+        );
+
+        assert_eq!(
+            ok_events(custom_events(input, &["zephyr.queue", "empty.only"]).await),
+            vec![
+                waiting(),
+                StreamEvent::Custom {
+                    event: "zephyr.queue".into(),
+                    data: json!(" x"),
+                },
+                StreamEvent::Custom {
+                    event: "zephyr.queue".into(),
+                    data: json!({"reordered": true}),
+                },
+                StreamEvent::Delta("OK".into()),
+                StreamEvent::Done {
+                    reason: FinishReason::Stop,
+                    usage: None,
+                },
+            ]
+        );
+    }
+
+    /// The whitelist is exact and case-sensitive, accepts multiple names, and
+    /// an empty list delivers no custom events (the sample's frames still go
+    /// through ordinary parsing: the custom payloads have no choices and do
+    /// not leak).
+    #[tokio::test]
+    async fn custom_sse_whitelist_is_exact_case_sensitive_and_multi_name() {
+        let input = concat!(
+            "event: zephyr.queue\n",
+            "data: {\"status\":\"waiting\"}\n",
+            "\n",
+            "event: other.event\n",
+            "data: {\"status\":\"other\"}\n",
+            "\n",
+            "event: Zephyr.Queue\n",
+            "data: {\"status\":\"case\"}\n",
+            "\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"OK\"},\"finish_reason\":\"stop\"}]}\n",
+            "\n",
+            "data: [DONE]\n",
+            "\n",
+        );
+
+        let expected_tail = vec![
+            StreamEvent::Delta("OK".into()),
+            StreamEvent::Done {
+                reason: FinishReason::Stop,
+                usage: None,
+            },
+        ];
+        let empty = ok_events(custom_events(input, &[]).await);
+        assert_eq!(empty, expected_tail);
+
+        let case_mismatch = ok_events(custom_events(input, &["ZEPHYR.QUEUE"]).await);
+        assert_eq!(case_mismatch, expected_tail);
+
+        let both = ok_events(custom_events(input, &["zephyr.queue", "other.event"]).await);
+        assert_eq!(
+            both,
+            vec![
+                StreamEvent::Custom {
+                    event: "zephyr.queue".into(),
+                    data: json!({"status": "waiting"}),
+                },
+                StreamEvent::Custom {
+                    event: "other.event".into(),
+                    data: json!({"status": "other"}),
+                },
+                StreamEvent::Delta("OK".into()),
+                StreamEvent::Done {
+                    reason: FinishReason::Stop,
+                    usage: None,
+                },
+            ]
+        );
+    }
+
+    /// Unlisted named events never reach the ordinary parser: fake content
+    /// and `[DONE]` inside them are ignored as a whole, and the real frames
+    /// after them still deliver normally.
+    #[tokio::test]
+    async fn custom_sse_unknown_event_does_not_leak_or_terminate() {
+        let input = concat!(
+            "event: unlisted\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"LEAK\"},\"finish_reason\":\"stop\"}]}\n",
+            "\n",
+            "event: unlisted\n",
+            "data: [DONE]\n",
+            "\n",
+            "event: unlisted\n",
+            "data: not-json and must never reach the OpenAI parser\n",
+            "\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"OK\"}}]}\n",
+            "\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n",
+            "\n",
+            "data: [DONE]\n",
+            "\n",
+        );
+
+        assert_eq!(
+            ok_events(custom_events(input, &["zephyr.queue"]).await),
+            vec![
+                StreamEvent::Delta("OK".into()),
+                StreamEvent::Done {
+                    reason: FinishReason::Stop,
+                    usage: None,
+                },
+            ]
+        );
+    }
+
+    /// A registered event's payload is delivered verbatim even when it has
+    /// model-shaped fields; it contributes nothing to the aggregation,
+    /// reasoning, usage or terminal state.
+    #[tokio::test]
+    async fn custom_sse_registered_payload_never_changes_model_aggregation() {
+        let input = concat!(
+            "event: zephyr.queue\n",
+            "data: {\"status\":\"waiting\",\"choices\":[{\"delta\":{\"content\":\"SPOOF\"},\"finish_reason\":\"stop\"}],",
+            "\"usage\":{\"prompt_tokens\":999,\"completion_tokens\":999,\"total_tokens\":1998},",
+            "\"error\":{\"code\":\"bad\",\"message\":\"boom\"}}\n",
+            "\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"OK\"}}]}\n",
+            "\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n",
+            "\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1,\"total_tokens\":11}}\n",
+            "\n",
+            "data: [DONE]\n",
+            "\n",
+        );
+        let events = ok_events(custom_events(input, &["zephyr.queue"]).await);
+        assert_eq!(
+            events,
+            vec![
+                StreamEvent::Custom {
+                    event: "zephyr.queue".into(),
+                    data: json!({
+                        "status": "waiting",
+                        "choices": [{"delta": {"content": "SPOOF"}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 999, "completion_tokens": 999, "total_tokens": 1998},
+                        "error": {"code": "bad", "message": "boom"}
+                    }),
+                },
+                StreamEvent::Delta("OK".into()),
+                StreamEvent::Done {
+                    reason: FinishReason::Stop,
+                    usage: Some(Usage::new(10, 1)),
+                },
+            ]
+        );
+    }
+
+    /// An invalid JSON payload in a listed event is a decode error, never a
+    /// custom event; the error is generic (no raw payload echoed), the latch
+    /// survives the trailing `[DONE]`, and no Done is produced.
+    #[tokio::test]
+    async fn custom_sse_invalid_json_is_decode_error_without_echo_or_done() {
+        let marker = "SECRET_PAYLOAD_MARKER_123";
+        let input = format!(
+            concat!(
+                "event: zephyr.queue\n",
+                "data: {{\"status\":\"waiting\"}}\n",
+                "\n",
+                "event: zephyr.queue\n",
+                "data: {marker}\n",
+                "\n",
+                "data: {{\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n",
+                "\n",
+                "data: [DONE]\n",
+                "\n",
+            ),
+            marker = marker
+        );
+        let events = custom_events(&input, &["zephyr.queue"]).await;
+        assert_eq!(events.len(), 2, "unexpected events: {events:?}");
+        assert!(matches!(
+            &events[0],
+            Ok(StreamEvent::Custom { event, data })
+                if event == "zephyr.queue" && data == &json!({"status": "waiting"})
+        ));
+        match &events[1] {
+            Err(ProviderError::Decode { message }) => {
+                assert!(!message.contains(marker), "raw payload echoed: {message}");
+                assert!(!message.contains("status"), "raw payload echoed: {message}");
+            }
+            other => panic!("expected Decode error, got {other:?}"),
+        }
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, Ok(StreamEvent::Done { .. })))
+        );
+    }
+
+    /// Progress followed by the ordinary streamed-error chunk keeps the
+    /// structured StreamError and its vendor code; no success Done follows.
+    #[tokio::test]
+    async fn custom_sse_progress_then_ordinary_stream_error() {
+        let input = concat!(
+            "event: zephyr.queue\n",
+            "data: {\"status\":\"waiting\"}\n",
+            "\n",
+            "data: {\"error\":{\"code\":\"rate_limit_exceeded\",\"type\":\"rate_limit_error\",\"message\":\"rate limited\"}}\n",
+            "\n",
+            "data: [DONE]\n",
+            "\n",
+        );
+        let events = custom_events(input, &["zephyr.queue"]).await;
+        assert_eq!(events.len(), 2, "unexpected events: {events:?}");
+        assert!(matches!(&events[0], Ok(StreamEvent::Custom { .. })));
+        match &events[1] {
+            Err(ProviderError::StreamError {
+                code,
+                error_type,
+                message,
+                message_truncated,
+            }) => {
+                assert_eq!(code.as_deref(), Some("rate_limit_exceeded"));
+                assert_eq!(error_type.as_deref(), Some("rate_limit_error"));
+                assert_eq!(message, "rate limited");
+                assert!(!message_truncated);
+            }
+            other => panic!("expected StreamError, got {other:?}"),
+        }
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, Ok(StreamEvent::Done { .. })))
+        );
+    }
+
+    /// `message` and `error` keep their protocol meaning even when listed in
+    /// the whitelist: `message` is ordinary chat data, `error` is a stream
+    /// error; neither is ever delivered as Custom.
+    #[tokio::test]
+    async fn custom_sse_reserved_names_are_never_custom() {
+        let input = concat!(
+            "event: message\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"OK\"},\"finish_reason\":\"stop\"}]}\n",
+            "\n",
+            "event: error\n",
+            "data: {\"error\":{\"code\":\"vendor_code\",\"type\":\"vendor_type\",\"message\":\"vendor message\"}}\n",
+            "\n",
+            "data: [DONE]\n",
+            "\n",
+        );
+        let events = custom_events(input, &["message", "error", "zephyr.queue"]).await;
+        assert_eq!(events.len(), 2, "unexpected events: {events:?}");
+        assert_eq!(events[0], Ok(StreamEvent::Delta("OK".into())));
+        assert!(matches!(
+            &events[1],
+            Err(ProviderError::StreamError { code: Some(code), error_type: Some(error_type), .. })
+                if code == "vendor_code" && error_type == "vendor_type"
+        ));
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, Ok(StreamEvent::Custom { .. })))
+        );
+    }
+
+    /// A named `error` event may also carry the common vendor-named-error
+    /// envelope (top-level `message` / `code` / `type`); it becomes a
+    /// sanitized StreamError.
+    #[tokio::test]
+    async fn custom_sse_named_error_event_top_level_shape() {
+        let input = concat!(
+            "event: error\n",
+            "data: {\"code\":\"overloaded\",\"type\":\"server_error\",\"message\":\"<b>bad gateway</b>\"}\n",
+            "\n",
+            "data: [DONE]\n",
+            "\n",
+        );
+        let events = custom_events(input, &["error"]).await;
+        assert_eq!(events.len(), 1, "unexpected events: {events:?}");
+        match &events[0] {
+            Err(ProviderError::StreamError {
+                code,
+                error_type,
+                message,
+                ..
+            }) => {
+                assert_eq!(code.as_deref(), Some("overloaded"));
+                assert_eq!(error_type.as_deref(), Some("server_error"));
+                assert_eq!(message, "bad gateway");
+            }
+            other => panic!("expected StreamError, got {other:?}"),
+        }
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, Ok(StreamEvent::Done { .. })))
+        );
+    }
+
+    /// Only `[DONE]` in a default / `message` frame terminates. Named frames
+    /// (whitelisted or reserved `error`) carrying `[DONE]` cannot fake a
+    /// successful end; nor can an unlisted named event.
+    #[tokio::test]
+    async fn custom_sse_named_events_cannot_fake_done() {
+        for event_name in ["zephyr.queue", "error"] {
+            let input = format!(
+                "event: {event_name}\ndata: [DONE]\n\ndata: {{\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n"
+            );
+            let events = custom_events(&input, &["zephyr.queue"]).await;
+            assert_eq!(
+                events.len(),
+                1,
+                "{event_name}: unexpected events: {events:?}"
+            );
+            assert!(
+                matches!(&events[0], Err(ProviderError::Decode { .. })),
+                "{event_name}: expected Decode, got {:?}",
+                events[0]
+            );
+        }
+
+        // Unlisted named `[DONE]` is ignored completely; only progress-like
+        // silence remains, so EOF is the usual missing-terminal error.
+        let unlisted = "event: unlisted\ndata: [DONE]\n\n";
+        let events = custom_events(unlisted, &["zephyr.queue"]).await;
+        assert_eq!(events.len(), 1, "unexpected events: {events:?}");
+        assert!(matches!(
+            &events[0],
+            Err(ProviderError::Protocol { message }) if message.contains("without finish_reason")
+        ));
+    }
+
+    /// EOF before the terminating blank line discards the pending custom
+    /// event(s); with only progress the stream fails with the ordinary
+    /// missing-finish_reason protocol error.
+    #[tokio::test]
+    async fn custom_sse_half_frame_eof_is_not_dispatched() {
+        let complete_then_half = concat!(
+            "event: zephyr.queue\n",
+            "data: {\"status\":\"waiting\"}\n",
+            "\n",
+            "event: zephyr.queue\n",
+            "data: {\"status\":\"running\"}\n",
+        );
+        let events = custom_events(complete_then_half, &["zephyr.queue"]).await;
+        assert_eq!(events.len(), 2, "unexpected events: {events:?}");
+        assert!(
+            matches!(&events[0], Ok(StreamEvent::Custom { data, .. }) if data == &json!({"status":"waiting"}))
+        );
+        assert!(matches!(
+            &events[1],
+            Err(ProviderError::Protocol { message }) if message.contains("without finish_reason")
+        ));
+
+        // Same with a complete trailing newline but still no blank line.
+        let events = custom_events(complete_then_half, &["zephyr.queue"]).await;
+        assert_eq!(events.len(), 2);
+        assert!(!events.iter().any(|event| {
+            matches!(event, Ok(StreamEvent::Custom { data, .. }) if data == &json!({"status":"running"}))
+        }));
+
+        // A complete ordinary finish_reason frame followed by an unterminated
+        // custom frame: the custom frame is discarded and the ordinary EOF
+        // Done fallback still applies.
+        let finish_then_half = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n",
+            "\n",
+            "event: zephyr.queue\n",
+            "data: {\"status\":\"late\"}",
+        );
+        let events = ok_events(custom_events(finish_then_half, &["zephyr.queue"]).await);
+        assert_eq!(
+            events,
+            vec![StreamEvent::Done {
+                reason: FinishReason::Stop,
+                usage: None,
+            }]
+        );
+    }
+
+    /// The cumulative event-data limit counts the `\n` joining multiple
+    /// `data:` lines; exceeding it is the existing size error and terminates.
+    #[tokio::test]
+    async fn custom_sse_cumulative_event_limit_counts_joined_newline() {
+        // The first line fits the per-line limit exactly; adding the second
+        // data line (+ its joining newline) pushes the event over 1 MiB.
+        let first = "a".repeat(MAX_SSE_LINE - "data: ".len());
+        let input = format!("event: zephyr.queue\ndata: {first}\ndata: bbbbbb\n\n");
+        let events = custom_events(&input, &["zephyr.queue"]).await;
+        assert_eq!(events.len(), 1, "unexpected events: {events:?}");
+        assert!(matches!(
+            &events[0],
+            Err(ProviderError::ResponseTooLarge { limit_bytes })
+                if *limit_bytes == MAX_SSE_EVENT_DATA
+        ));
+    }
+
+    /// The per-line 1 MiB limit is retained in the enabled framing path.
+    #[tokio::test]
+    async fn custom_sse_single_line_limit_is_retained() {
+        let input = format!("data: {}\n\n", "x".repeat(MAX_SSE_LINE));
+        let events = custom_events(&input, &["zephyr.queue"]).await;
+        assert_eq!(events.len(), 1, "unexpected events: {events:?}");
+        assert!(matches!(
+            &events[0],
+            Err(ProviderError::ResponseTooLarge { limit_bytes })
+                if *limit_bytes == MAX_SSE_LINE
+        ));
+    }
+
+    /// Reasoning, text, streamed tool-call aggregation, finish_reason,
+    /// trailing usage and the prompt-cache breakdown keep their legacy
+    /// behavior when the WHATWG framing path is enabled.
+    #[tokio::test]
+    async fn custom_sse_enabled_path_preserves_reasoning_tools_and_cache_usage() {
+        let input = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"think\"}}]}\n",
+            "\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"let me \"}}]}\n",
+            "\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"f\",\"arguments\":\"{\\\"a\\\":\"}}]}}]}\n",
+            "\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"1}\"}}]}}]}\n",
+            "\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n",
+            "\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15,\"prompt_tokens_details\":{\"cached_tokens\":3}}}\n",
+            "\n",
+            "data: [DONE]\n",
+            "\n",
+        );
+        let events = ok_events(custom_events(input, &["zephyr.queue"]).await);
+        assert_eq!(
+            events,
+            vec![
+                StreamEvent::Reasoning("think".into()),
+                StreamEvent::Delta("let me ".into()),
+                StreamEvent::ToolCall {
+                    id: "c1".into(),
+                    name: "f".into(),
+                    arguments: "{\"a\":1}".into(),
+                },
+                StreamEvent::Done {
+                    reason: FinishReason::Stop,
+                    usage: Some(Usage::new(10, 5).with_cached_tokens(3)),
+                },
+            ]
+        );
+    }
+
+    /// The whitelist is receive-side only: the serialized request body is
+    /// identical with and without it.
+    #[test]
+    fn custom_sse_whitelist_does_not_change_request_wire() {
+        let request = ChatRequest {
+            messages: vec![Message::user("hi")],
+            ..Default::default()
+        };
+        let plain = OpenAiProvider::new("http://127.0.0.1:1", "sk-test", "model");
+        let with_events = OpenAiProvider::new("http://127.0.0.1:1", "sk-test", "model")
+            .with_custom_sse_events(["zephyr.queue"]);
+        assert_eq!(
+            serde_json::to_value(plain.wire_request(&request, true)).unwrap(),
+            serde_json::to_value(with_events.wire_request(&request, true)).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(plain.wire_request(&request, false)).unwrap(),
+            serde_json::to_value(with_events.wire_request(&request, false)).unwrap()
+        );
+        assert!(plain.custom_sse_events.is_empty());
+        assert!(
+            OpenAiProvider::new("http://127.0.0.1:1", "sk-test", "model")
+                .with_custom_sse_events(Vec::<String>::new())
+                .custom_sse_events
+                .is_empty()
+        );
+        assert!(with_events.custom_sse_events.contains("zephyr.queue"));
+        let owned = OpenAiProvider::new("http://127.0.0.1:1", "sk-test", "model")
+            .with_custom_sse_events(vec!["alpha".to_string(), "beta".to_string()]);
+        assert!(owned.custom_sse_events.contains("alpha"));
+        assert!(owned.custom_sse_events.contains("beta"));
+    }
+
+    async fn read_http_request(socket: &mut tokio::net::TcpStream) -> String {
+        use tokio::io::AsyncReadExt;
+
+        let mut bytes = Vec::new();
+        let mut buf = [0u8; 4096];
+        let mut header_end: Option<usize> = None;
+        loop {
+            let n = socket.read(&mut buf).await.expect("read request");
+            assert!(n > 0, "connection closed before a full request arrived");
+            bytes.extend_from_slice(&buf[..n]);
+            if header_end.is_none() {
+                header_end = bytes
+                    .windows(4)
+                    .position(|window| window == b"\r\n\r\n")
+                    .map(|index| index + 4);
+            }
+            if let Some(end) = header_end {
+                let head = String::from_utf8_lossy(&bytes[..end]).to_ascii_lowercase();
+                let content_length = head
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .and_then(|value| value.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                if bytes.len() >= end + content_length {
+                    break;
+                }
+            }
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    fn chunked(part: &str) -> Vec<u8> {
+        format!("{:x}\r\n{}\r\n", part.len(), part).into_bytes()
+    }
+
+    async fn collect_provider_events(provider: &OpenAiProvider) -> Vec<StreamEvent> {
+        let mut stream = provider
+            .stream_chat(ChatRequest {
+                messages: vec![Message::user("hi")],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let mut events = Vec::new();
+        while let Some(event) = stream.next().await {
+            events.push(event.expect("provider stream must succeed"));
+        }
+        events
+    }
+
+    /// The first progress event is readable while the local server still
+    /// holds the connection open and has sent no model body at all. The
+    /// server waits for that confirmation before sending the rest; the
+    /// provider issues exactly one POST.
+    #[tokio::test]
+    async fn custom_sse_first_progress_arrives_before_rest_with_single_post() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (first_seen_tx, first_seen_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let request = read_http_request(&mut socket).await;
+
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            let first = "event: zephyr.queue\ndata: {\"status\":\"waiting\",\"position\":2}\n\n";
+            socket.write_all(&chunked(first)).await.unwrap();
+            socket.flush().await.unwrap();
+
+            // No model body, no next frame and no EOF have been sent yet.
+            tokio::time::timeout(Duration::from_secs(5), first_seen_rx)
+                .await
+                .expect("first progress was not delivered before the rest of the body")
+                .expect("first-progress signal was dropped");
+
+            let rest = [
+                "event: zephyr.queue\ndata: {\"status\":\"waiting\",\"position\":2}\n\n",
+                "event: zephyr.queue\ndata: {\"status\":\"running\"}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"OK\"},\"finish_reason\":null}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1,\"total_tokens\":11}}\n\n",
+                "data: [DONE]\n\n",
+            ];
+            for part in rest {
+                socket.write_all(&chunked(part)).await.unwrap();
+            }
+            socket.write_all(b"0\r\n\r\n").await.unwrap();
+            socket.shutdown().await.unwrap();
+
+            let extra = tokio::time::timeout(Duration::from_millis(200), listener.accept()).await;
+            assert!(extra.is_err(), "a retry / second POST must not be made");
+            request
+        });
+
+        let provider = OpenAiProvider::new(format!("http://{addr}"), "sk-test", "model")
+            .with_custom_sse_events(["zephyr.queue"])
+            .with_idle_timeout(Duration::from_secs(2))
+            .with_stream_timeout(Duration::from_secs(10));
+        let run = RunContext::generated();
+        let context = ProviderRequestContext::from_run_context("custom-sse", &run);
+        let mut stream = provider
+            .stream_chat_with_context(
+                ChatRequest {
+                    messages: vec![Message::user("hi")],
+                    ..Default::default()
+                },
+                &context,
+            )
+            .await
+            .unwrap();
+
+        let first = tokio::time::timeout(Duration::from_secs(3), stream.next())
+            .await
+            .expect("first progress must not wait for model body or EOF")
+            .expect("stream ended before first progress")
+            .expect("first progress errored");
+        assert_eq!(first, waiting());
+        first_seen_tx.send(()).unwrap();
+
+        let rest = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut events = Vec::new();
+            while let Some(event) = stream.next().await {
+                events.push(event.expect("rest of stream must succeed"));
+            }
+            events
+        })
+        .await
+        .expect("rest of stream timed out");
+        assert_eq!(
+            rest,
+            vec![
+                waiting(),
+                running(),
+                StreamEvent::Delta("OK".into()),
+                StreamEvent::Done {
+                    reason: FinishReason::Stop,
+                    usage: Some(Usage::new(10, 1)),
+                },
+            ]
+        );
+
+        let request = server.await.unwrap();
+        assert!(
+            request.starts_with("POST /chat/completions HTTP/1.1"),
+            "request: {request}"
+        );
+        assert!(
+            request.contains("\"stream\":true"),
+            "stream flag: {request}"
+        );
+        assert!(
+            !request.contains("zephyr.queue"),
+            "the receive-side whitelist leaked into the request: {request}"
+        );
+        assert_eq!(request.matches("POST /chat/completions").count(), 1);
+    }
+
+    /// The whitelist is per provider instance: two providers, the same
+    /// response, different accepted names.
+    #[tokio::test]
+    async fn custom_sse_whitelist_is_per_provider_instance() {
+        let body = concat!(
+            "event: alpha\ndata: {\"n\":1}\n\n",
+            "event: beta\ndata: {\"n\":2}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let response = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let done = StreamEvent::Done {
+            reason: FinishReason::Stop,
+            usage: None,
+        };
+
+        let (addr, server) = one_shot_server(response.clone()).await;
+        let alpha = OpenAiProvider::new(format!("http://{addr}"), "sk-test", "model")
+            .with_custom_sse_events(["alpha"]);
+        assert_eq!(
+            collect_provider_events(&alpha).await,
+            vec![
+                StreamEvent::Custom {
+                    event: "alpha".into(),
+                    data: json!({"n": 1}),
+                },
+                done.clone(),
+            ]
+        );
+        server.await.unwrap();
+
+        let (addr, server) = one_shot_server(response).await;
+        let beta = OpenAiProvider::new(format!("http://{addr}"), "sk-test", "model")
+            .with_custom_sse_events(["beta"]);
+        assert_eq!(
+            collect_provider_events(&beta).await,
+            vec![
+                StreamEvent::Custom {
+                    event: "beta".into(),
+                    data: json!({"n": 2}),
+                },
+                done,
+            ]
+        );
+        server.await.unwrap();
+    }
+
+    /// With no whitelist (the default) the legacy line-based rules still
+    /// apply: `data:` lines need no blank-line framing and the last line may
+    /// omit its trailing newline.
+    #[tokio::test]
+    async fn custom_sse_disabled_keeps_legacy_line_framing() {
+        let body = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"OK\"}}]}\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1,\"total_tokens\":11}}\n",
+            "data: [DONE]",
+        );
+        let response = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let (addr, server) = one_shot_server(response).await;
+        let provider = OpenAiProvider::new(format!("http://{addr}"), "sk-test", "model")
+            .with_custom_sse_events(Vec::<String>::new());
+        let events = collect_provider_events(&provider).await;
+        assert_eq!(
+            events,
+            vec![
+                StreamEvent::Delta("OK".into()),
+                StreamEvent::Done {
+                    reason: FinishReason::Stop,
+                    usage: Some(Usage::new(10, 1)),
+                },
+            ]
+        );
+        server.await.unwrap();
+    }
+
+    /// Continuous valid progress resets the idle timer (each gap is shorter
+    /// than the idle timeout) and still completes normally.
+    #[tokio::test]
+    async fn custom_sse_progress_crosses_multiple_idle_periods() {
+        let chunks = async_stream::stream! {
+            for i in 0..10u32 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                yield Ok::<Vec<u8>, reqwest::Error>(
+                    format!("event: zephyr.queue\ndata: {{\"n\":{i}}}\n\n").into_bytes(),
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            yield Ok::<Vec<u8>, reqwest::Error>(
+                b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_vec(),
+            );
+        };
+        let aggregator = Arc::new(Mutex::new(ToolCallAggregator::default()));
+        let stream = sse_stream_with_custom(
+            Box::pin(chunks),
+            Duration::from_millis(200),
+            Duration::from_secs(5),
+            aggregator,
+            custom_names(&["zephyr.queue"]),
+        );
+        let started = Instant::now();
+        let events = tokio::time::timeout(Duration::from_secs(3), stream.collect::<Vec<_>>())
+            .await
+            .expect("the progress stream should finish");
+        assert!(started.elapsed() >= Duration::from_millis(150));
+        assert_eq!(events.len(), 11, "unexpected events: {events:?}");
+        for (i, event) in events[..10].iter().enumerate() {
+            assert_eq!(
+                event,
+                &Ok(StreamEvent::Custom {
+                    event: "zephyr.queue".into(),
+                    data: json!({"n": i}),
+                })
+            );
+        }
+        assert_eq!(
+            events[10],
+            Ok(StreamEvent::Done {
+                reason: FinishReason::Stop,
+                usage: None,
+            })
+        );
+    }
+
+    /// After progress, silence still triggers the idle timeout and ends the
+    /// stream (no Done).
+    #[tokio::test]
+    async fn custom_sse_silence_after_progress_still_times_out_on_idle() {
+        let chunks = async_stream::stream! {
+            yield Ok::<Vec<u8>, reqwest::Error>(
+                b"event: zephyr.queue\ndata: {\"status\":\"waiting\"}\n\n".to_vec(),
+            );
+            std::future::pending::<()>().await;
+        };
+        let aggregator = Arc::new(Mutex::new(ToolCallAggregator::default()));
+        let stream = sse_stream_with_custom(
+            Box::pin(chunks),
+            Duration::from_millis(60),
+            Duration::from_secs(5),
+            aggregator,
+            custom_names(&["zephyr.queue"]),
+        );
+        let mut stream = Box::pin(stream);
+        let first = stream.next().await.unwrap().unwrap();
+        assert!(matches!(first, StreamEvent::Custom { .. }));
+        let started = Instant::now();
+        let next = tokio::time::timeout(Duration::from_secs(1), stream.next())
+            .await
+            .expect("idle timeout must fire");
+        assert!(matches!(
+            next,
+            Some(Err(ProviderError::Timeout(TimeoutStage::Idle)))
+        ));
+        assert!(started.elapsed() >= Duration::from_millis(40));
+        assert!(stream.next().await.is_none());
+    }
+
+    /// Continuous progress cannot extend the fixed total stream deadline.
+    #[tokio::test]
+    async fn custom_sse_continuous_progress_does_not_extend_total_deadline() {
+        let chunks = async_stream::stream! {
+            let mut i = 0u32;
+            loop {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                i += 1;
+                yield Ok::<Vec<u8>, reqwest::Error>(
+                    format!("event: zephyr.queue\ndata: {{\"n\":{i}}}\n\n").into_bytes(),
+                );
+            }
+        };
+        let aggregator = Arc::new(Mutex::new(ToolCallAggregator::default()));
+        let stream = sse_stream_with_custom(
+            Box::pin(chunks),
+            Duration::from_secs(1),
+            Duration::from_millis(120),
+            aggregator,
+            custom_names(&["zephyr.queue"]),
+        );
+        let started = Instant::now();
+        let events = tokio::time::timeout(Duration::from_secs(1), stream.collect::<Vec<_>>())
+            .await
+            .expect("the total deadline must stop continuous progress");
+        assert!(started.elapsed() < Duration::from_millis(800));
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, Ok(StreamEvent::Custom { .. })))
+        );
+        assert!(matches!(
+            events.last(),
+            Some(Err(ProviderError::Timeout(TimeoutStage::StreamTotal)))
+        ));
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, Ok(StreamEvent::Done { .. })))
+        );
+    }
+
+    /// The context deadline is absolute: continuous progress does not extend
+    /// it, and the stream ends with a timeout error.
+    #[tokio::test]
+    async fn custom_sse_progress_does_not_extend_context_deadline() {
+        let chunks = async_stream::stream! {
+            loop {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                yield Ok::<Vec<u8>, reqwest::Error>(
+                    b"event: zephyr.queue\ndata: {\"status\":\"waiting\"}\n\n".to_vec(),
+                );
+            }
+        };
+        let aggregator = Arc::new(Mutex::new(ToolCallAggregator::default()));
+        let inner: BoxStream<'static, Result<StreamEvent, ProviderError>> =
+            Box::pin(sse_stream_with_custom(
+                Box::pin(chunks),
+                Duration::from_secs(1),
+                Duration::from_secs(5),
+                aggregator,
+                custom_names(&["zephyr.queue"]),
+            ));
+        let run = RunContext::generated().with_timeout(Duration::from_millis(120));
+        let context = ProviderRequestContext::from_run_context("deadline", &run);
+        let mut stream = Box::pin(stream_with_context(inner, context));
+        let started = Instant::now();
+        let events = tokio::time::timeout(Duration::from_secs(1), async {
+            let mut events = Vec::new();
+            while let Some(event) = stream.next().await {
+                events.push(event);
+            }
+            events
+        })
+        .await
+        .expect("the context deadline must stop continuous progress");
+        assert!(started.elapsed() < Duration::from_millis(800));
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, Ok(StreamEvent::Custom { .. })))
+        );
+        assert!(matches!(
+            events.last(),
+            Some(Err(ProviderError::Timeout(_)))
+        ));
+    }
+
+    /// Cancellation during a silent wait after progress wakes the pending
+    /// read immediately instead of waiting for the (30s) idle timeout, via the
+    /// public `stream_chat_with_context` path.
+    #[tokio::test]
+    async fn custom_sse_cancel_wakes_pending_progress_read() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _request = read_http_request(&mut socket).await;
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            let first = "event: zephyr.queue\ndata: {\"status\":\"waiting\",\"position\":2}\n\n";
+            socket.write_all(&chunked(first)).await.unwrap();
+            socket.flush().await.unwrap();
+            // Hold the connection open silently: only cancellation ends this.
+            std::future::pending::<()>().await;
+        });
+
+        let run = RunContext::generated();
+        let cancellation = run.cancellation.clone();
+        let context = ProviderRequestContext::from_run_context("cancel", &run);
+        let provider = OpenAiProvider::new(format!("http://{addr}"), "sk-test", "model")
+            .with_custom_sse_events(["zephyr.queue"])
+            .with_idle_timeout(Duration::from_secs(30))
+            .with_stream_timeout(Duration::from_secs(60));
+        let mut stream = provider
+            .stream_chat_with_context(
+                ChatRequest {
+                    messages: vec![Message::user("hi")],
+                    ..Default::default()
+                },
+                &context,
+            )
+            .await
+            .unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(3), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(first, waiting());
+
+        cancellation.cancel();
+        let started = Instant::now();
+        let cancelled = tokio::time::timeout(Duration::from_millis(500), stream.next())
+            .await
+            .expect("cancellation must wake the waiting read, not wait for idle");
+        assert!(matches!(cancelled, Some(Err(ProviderError::Cancelled))));
+        assert!(started.elapsed() < Duration::from_millis(500));
+        assert!(stream.next().await.is_none());
+        server.abort();
+    }
+
+    /// Comment-only SSE traffic never produces a Custom event and ends in the
+    /// ordinary missing-finish_reason error.
+    #[tokio::test]
+    async fn custom_sse_comments_only_produce_no_custom_event() {
+        let events =
+            custom_events(": keep-alive\n\n: another comment\n\n", &["zephyr.queue"]).await;
+        assert_eq!(events.len(), 1, "unexpected events: {events:?}");
+        assert!(matches!(
+            &events[0],
+            Err(ProviderError::Protocol { message }) if message.contains("without finish_reason")
+        ));
+    }
+
+    /// Complete frames sharing a chunk with a later framing error are still
+    /// delivered before the error.
+    #[tokio::test]
+    async fn custom_sse_completed_frame_before_same_chunk_error_is_delivered() {
+        let mut input = b"event: zephyr.queue\ndata: {\"status\":\"waiting\"}\n\n".to_vec();
+        input.extend_from_slice(format!("data: {}\n\n", "x".repeat(MAX_SSE_LINE)).as_bytes());
+        let events = custom_events_from_chunks(vec![input], &["zephyr.queue"]).await;
+        assert_eq!(events.len(), 2, "unexpected events: {events:?}");
+        assert!(matches!(&events[0], Ok(StreamEvent::Custom { .. })));
+        assert!(matches!(
+            &events[1],
+            Err(ProviderError::ResponseTooLarge { limit_bytes })
+                if *limit_bytes == MAX_SSE_LINE
+        ));
+    }
+
+    /// `event: error` is error-only: an ordinary-chunk-shaped payload can
+    /// never become Delta / tool calls / a finish reason and therefore can
+    /// never produce a Done, even when it contains `choices` and
+    /// `finish_reason`.
+    #[tokio::test]
+    async fn custom_sse_error_event_payload_never_becomes_model_output() {
+        for payload in [
+            r#"{"choices":[{"index":0,"delta":{"content":"INJECTED"},"finish_reason":"stop"}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"content":"INJECTED"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#,
+            r#"{"tool_calls":[{"index":0,"id":"c0","function":{"name":"f","arguments":"{}"}}]}"#,
+        ] {
+            let input = format!("event: error\ndata: {payload}\n\ndata: [DONE]\n\n");
+            let events = custom_events(&input, &["zephyr.queue"]).await;
+            assert_eq!(events.len(), 1, "unexpected events: {events:?}");
+            assert!(
+                matches!(&events[0], Err(ProviderError::StreamError { .. })),
+                "expected generic StreamError, got {:?}",
+                events[0]
+            );
+            assert!(
+                !events
+                    .iter()
+                    .any(|event| matches!(event, Ok(StreamEvent::Done { .. })))
+            );
+        }
+    }
+
+    /// A null `error` member with top-level vendor detail is still a stream
+    /// error (not an empty ordinary chunk), and the string-form vendor error
+    /// keeps its message as a StreamError.
+    #[tokio::test]
+    async fn custom_sse_error_event_handles_null_member_and_string_error() {
+        let input = concat!(
+            "event: error\n",
+            "data: {\"error\":null,\"code\":\"overloaded\",\"type\":\"server_error\",\"message\":\"boom\"}\n",
+            "\n",
+            "data: [DONE]\n",
+            "\n",
+        );
+        let events = custom_events(input, &["error"]).await;
+        assert_eq!(events.len(), 1, "unexpected events: {events:?}");
+        assert!(matches!(
+            &events[0],
+            Err(ProviderError::StreamError {
+                code: Some(code),
+                error_type: Some(error_type),
+                message,
+                ..
+            }) if code == "overloaded"
+                && error_type == "server_error"
+                && message == "boom"
+        ));
+
+        let input = "event: error\ndata: {\"error\":\"upstream down\"}\n\n";
+        let events = custom_events(input, &["error"]).await;
+        assert_eq!(events.len(), 1, "unexpected events: {events:?}");
+        assert!(matches!(
+            &events[0],
+            Err(ProviderError::StreamError { message, .. }) if message == "upstream down"
+        ));
+    }
+
+    /// When the total budget is shorter than the idle timeout, the pending
+    /// read is capped at the remaining total budget and reports StreamTotal.
+    #[tokio::test]
+    async fn custom_sse_total_deadline_caps_idle_wait() {
+        let chunks = async_stream::stream! {
+            yield Ok::<Vec<u8>, reqwest::Error>(
+                b"event: zephyr.queue\ndata: {\"status\":\"waiting\"}\n\n".to_vec(),
+            );
+            std::future::pending::<()>().await;
+        };
+        let aggregator = Arc::new(Mutex::new(ToolCallAggregator::default()));
+        let stream = sse_stream_with_custom(
+            Box::pin(chunks),
+            Duration::from_secs(2),
+            Duration::from_millis(100),
+            aggregator,
+            custom_names(&["zephyr.queue"]),
+        );
+        let mut stream = Box::pin(stream);
+        let first = stream.next().await.unwrap().unwrap();
+        assert!(matches!(first, StreamEvent::Custom { .. }));
+        let started = Instant::now();
+        let next = tokio::time::timeout(Duration::from_millis(800), stream.next())
+            .await
+            .expect("the total deadline must cap the idle wait");
+        assert!(matches!(
+            next,
+            Some(Err(ProviderError::Timeout(TimeoutStage::StreamTotal)))
+        ));
+        assert!(started.elapsed() < Duration::from_millis(800));
+    }
+
+    /// The same cap applies to the legacy line-based path when a caller sets
+    /// total shorter than idle.
+    #[tokio::test]
+    async fn sse_lines_total_deadline_caps_idle_wait() {
+        let mut stream = Box::pin(sse_lines(
+            futures::stream::pending::<Result<Vec<u8>, reqwest::Error>>(),
+            Duration::from_secs(2),
+            Duration::from_millis(100),
+        ));
+        let next = tokio::time::timeout(Duration::from_millis(800), stream.next())
+            .await
+            .expect("the total deadline must cap the idle wait");
+        assert!(matches!(
+            next,
+            Some(Err(ProviderError::Timeout(TimeoutStage::StreamTotal)))
+        ));
+        assert!(stream.next().await.is_none());
+    }
+
+    /// Configuring the receive-side whitelist does not affect non-streaming
+    /// `chat`: the response is the usual ChatResponse.
+    #[tokio::test]
+    async fn custom_sse_whitelist_does_not_affect_chat() {
+        let body = r#"{"choices":[{"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3}}"#;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let (addr, server) = one_shot_server(response).await;
+        let provider = OpenAiProvider::new(format!("http://{addr}"), "sk-test", "model")
+            .with_custom_sse_events(["zephyr.queue"]);
+        let reply = provider
+            .chat(ChatRequest {
+                messages: vec![Message::user("hi")],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(reply.message, Message::assistant("hi"));
+        assert_eq!(reply.usage, Some(Usage::new(1, 2)));
+        server.await.unwrap();
     }
 }

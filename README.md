@@ -334,6 +334,35 @@ mid-reply leaves no residue and the next turn starts fresh.
 - With `features = ["tracing"]`, loops emit `tracing` spans at fixed points.
   No subscriber is installed; bring your own, such as `tracing-subscriber`.
 
+#### Custom SSE events
+
+`OpenAiProvider` can opt in, per instance, to selected server-sent events and
+deliver them as `StreamEvent::Custom { event, data }`. The whitelist is matched
+exactly and case-sensitively, is receive-side only, and is disabled by default.
+Custom events never contribute to text, reasoning, tool calls, usage or the
+terminal state; only a default/`message` frame's `[DONE]` can end the stream.
+
+```rust
+use futures::StreamExt;
+use molo::{OpenAiProvider, Provider, StreamEvent};
+
+let provider = OpenAiProvider::new(base_url, api_key, model)
+    .with_custom_sse_events(["zephyr.queue"]);
+let mut stream = provider.stream_chat(request).await?;
+while let Some(event) = stream.next().await {
+    match event? {
+        StreamEvent::Custom { event, data } => { /* caller-owned progress */ }
+        StreamEvent::Delta(text) => print!("{text}"),
+        StreamEvent::Done { .. } => break,
+        _ => {}
+    }
+}
+```
+
+With a non-empty whitelist, responses are framed as WHATWG server-sent events
+(blank-line dispatch, LF/CRLF/CR, one leading UTF-8 BOM, multiline JSON data).
+The self-contained `custom_sse_events` example runs against a loopback server.
+
 ## 📚 Examples
 
 All examples live in `examples/`. Most real-provider examples read
@@ -370,6 +399,7 @@ marked ✦.
 | `chat` | `cargo run --example chat --features openai` | Plain chat with a real model |
 | `chat_stream` | `cargo run --example chat_stream --features openai` | Streaming chat, tokens as they arrive |
 | `multimodal` | `cargo run --example multimodal --features openai -- <image path>` | Image input (`ContentBlock::Image`) to a multimodal model |
+| ✦ `custom_sse_events` | `cargo run --example custom_sse_events --features openai` | Opt-in named SSE progress events via `StreamEvent::Custom` and a loopback server |
 | ✦ `fake_provider` | `cargo run --example fake_provider` | Scripted replies for testing your own loop |
 | `retry` | `cargo run --example retry --features openai` | `RetryProvider` wrapper |
 | `usage` | `cargo run --example usage --features openai,structured` | Per-run execution summary (tokens, rounds) |

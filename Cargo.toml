@@ -131,6 +131,10 @@ name = "confirm_agent"
 required-features = ["openai", "structured", "cli-channel"]
 
 [[example]]
+name = "custom_sse_events"
+required-features = ["openai"]
+
+[[example]]
 name = "event_channel_agent"
 required-features = ["openai", "structured"]
 

@@ -301,6 +301,33 @@ for tool in client.tools().await? {
 - 启用 `features = ["tracing"]` 后，loop 会在固定点发出 `tracing` spans。molo 不安装
   subscriber；你可以接入自己的 `tracing-subscriber`。
 
+#### 自定义 SSE 事件
+
+`OpenAiProvider` 可以按实例选择性接收服务端命名 SSE 事件，并以
+`StreamEvent::Custom { event, data }` 交付。白名单精确匹配、区分大小写，只用于接收端，
+默认关闭。自定义事件不参与正文、推理、工具调用、用量或终态；只有默认/`message`
+帧中的 `[DONE]` 才能结束流。
+
+```rust
+use futures::StreamExt;
+use molo::{OpenAiProvider, Provider, StreamEvent};
+
+let provider = OpenAiProvider::new(base_url, api_key, model)
+    .with_custom_sse_events(["zephyr.queue"]);
+let mut stream = provider.stream_chat(request).await?;
+while let Some(event) = stream.next().await {
+    match event? {
+        StreamEvent::Custom { event, data } => { /* 调用方定义的进度语义 */ }
+        StreamEvent::Delta(text) => print!("{text}"),
+        StreamEvent::Done { .. } => break,
+        _ => {}
+    }
+}
+```
+
+配置了非空白名单后，响应按 WHATWG server-sent events 分帧（空行分发、LF/CRLF/CR、
+流首一个 UTF-8 BOM、多行 JSON）。自包含的 `custom_sse_events` 示例使用回环模拟服务。
+
 ## 📚 示例
 
 所有示例都在 `examples/`。大多数真实 provider 示例会从 `.env` 读取 `MOLO_API_KEY` /
@@ -336,6 +363,7 @@ for tool in client.tools().await? {
 | `chat` | `cargo run --example chat --features openai` | 使用真实模型的 plain chat |
 | `chat_stream` | `cargo run --example chat_stream --features openai` | Streaming chat，逐 token 输出 |
 | `multimodal` | `cargo run --example multimodal --features openai -- <image path>` | 多模态模型的图片输入（`ContentBlock::Image`） |
+| ✦ `custom_sse_events` | `cargo run --example custom_sse_events --features openai` | 通过 `StreamEvent::Custom` 接收命名 SSE 进度事件（回环服务） |
 | ✦ `fake_provider` | `cargo run --example fake_provider` | 用脚本化回复测试自己的 loop |
 | `retry` | `cargo run --example retry --features openai` | `RetryProvider` wrapper |
 | `usage` | `cargo run --example usage --features openai,structured` | 每次 run 的执行摘要（tokens、rounds） |

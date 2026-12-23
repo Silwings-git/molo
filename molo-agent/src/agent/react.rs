@@ -4189,6 +4189,60 @@ mod tests {
         assert!(stream.next().await.is_none()); // terminated, no Done
     }
 
+    /// Custom provider events opt in at the caller's UI layer; the Agent's
+    /// aggregator has not opted in, so they produce no MessageChunk and never
+    /// enter the conversation history. The following text and Done work as
+    /// usual.
+    #[tokio::test]
+    async fn stream_custom_events_are_ignored_by_the_agent() {
+        struct CustomEventsThenText;
+        #[async_trait::async_trait]
+        impl Provider for CustomEventsThenText {
+            async fn chat_with_context(
+                &self,
+                _request: ChatRequest,
+                _context: &ProviderRequestContext,
+            ) -> Result<ChatResponse, ProviderError> {
+                unreachable!("this test uses the streaming path only")
+            }
+
+            async fn stream_chat_with_context(
+                &self,
+                _request: ChatRequest,
+                _context: &ProviderRequestContext,
+            ) -> Result<BoxStream<'static, Result<StreamEvent, ProviderError>>, ProviderError>
+            {
+                Ok(Box::pin(futures::stream::iter(vec![
+                    Ok(StreamEvent::Custom {
+                        event: "zephyr.queue".into(),
+                        data: serde_json::json!({"status": "waiting", "position": 2}),
+                    }),
+                    Ok(StreamEvent::Custom {
+                        event: "zephyr.queue".into(),
+                        data: serde_json::json!({"status": "running"}),
+                    }),
+                    Ok(StreamEvent::Delta("OK".into())),
+                    Ok(StreamEvent::Done {
+                        reason: FinishReason::Stop,
+                        usage: Some(Usage::new(10, 1)),
+                    }),
+                ])))
+            }
+        }
+
+        let mut agent = ReActAgent::new(CustomEventsThenText, ToolRegistry::new(), "");
+        let mut stream = agent.run_stream("hi").await.unwrap();
+        let chunks: Vec<MessageChunk> = stream.by_ref().map(|chunk| chunk.unwrap()).collect().await;
+        drop(stream);
+        assert_eq!(chunks.len(), 2, "unexpected chunks: {chunks:?}");
+        assert_eq!(chunks[0], MessageChunk::Delta("OK".into()));
+        assert_done_summary(&chunks[1], 1, 0, Usage::new(10, 1), false);
+        assert_eq!(
+            agent.memory.context().await.unwrap(),
+            vec![Message::user("hi"), Message::assistant("OK")]
+        );
+    }
+
     /// Script exhausted (one extra round): Err(ProviderError::Protocol("script
     /// exhausted")).
     #[tokio::test]
